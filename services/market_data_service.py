@@ -402,3 +402,150 @@ def get_top_movers_by_direction(limit: int = 10) -> dict:
 def get_watchlist() -> pd.DataFrame:
     """Return default watchlist data."""
     return mock_data.get_watchlist()
+
+
+def get_vix_market_read(periods: int = 90) -> dict:
+    """
+    Fear/volatility read for Market Snapshot.
+    Prefers spot VIX; falls back to VIXY proxy with relative regime.
+    """
+    history = None
+    source = "Unavailable"
+    is_spot = False
+    label = "VIX"
+
+    if should_use_alpha_vantage("market") and alpha_vantage_provider.is_configured():
+        try:
+            history = alpha_vantage_provider.get_vix_history(periods=periods)
+            source = history.attrs.get("source", "Alpha Vantage")
+            is_spot = bool(history.attrs.get("is_spot_vix", False))
+            label = str(history.attrs.get("label", "VIX" if is_spot else "VIXY"))
+        except alpha_vantage_provider.AlphaVantageError as exc:
+            source = f"Mock fallback — live VIX unavailable: {exc}"
+
+    if history is None or history.empty or "Close" not in history.columns:
+        history = mock_data.get_vix_history(periods=periods)
+        source = history.attrs.get("source", source)
+        is_spot = bool(history.attrs.get("is_spot_vix", True))
+        label = str(history.attrs.get("label", "VIX (mock)"))
+
+    closes = pd.to_numeric(history["Close"], errors="coerce").dropna()
+    level = float(closes.iloc[-1])
+    previous = float(closes.iloc[-2]) if len(closes) > 1 else level
+    change_pct = ((level - previous) / previous * 100) if previous else 0.0
+    regime = _classify_vix_regime(level, closes, is_spot=is_spot)
+
+    return {
+        "level": round(level, 2),
+        "change_pct": round(change_pct, 2),
+        "source": source,
+        "is_spot_vix": is_spot,
+        "label": label,
+        "regime": regime["name"],
+        "regime_color": regime["color"],
+        "market_lean": regime["lean"],
+        "interpretation": regime["interpretation"],
+        "history": history,
+    }
+
+
+def _classify_vix_regime(level: float, closes: pd.Series, *, is_spot: bool) -> dict:
+    """Map VIX (or proxy) level into calm→fear regimes for the Market Snapshot."""
+    if is_spot:
+        if level < 15:
+            return {
+                "name": "Calm",
+                "color": "#1a7f4e",
+                "lean": "Risk-on backdrop — low fear / low expected volatility",
+                "interpretation": (
+                    f"Spot VIX at {level:.2f} is in the calm zone (<15). "
+                    "Equity markets usually treat this as a lower-protection, risk-tolerant backdrop."
+                ),
+            }
+        if level < 20:
+            return {
+                "name": "Normal",
+                "color": "#5a9e6f",
+                "lean": "Balanced volatility — neither complacent nor stressed",
+                "interpretation": (
+                    f"Spot VIX at {level:.2f} is in a normal band (15–20). "
+                    "Expected moves are moderate; watch whether VIX is rising or falling from here."
+                ),
+            }
+        if level < 25:
+            return {
+                "name": "Elevated",
+                "color": "#c9a227",
+                "lean": "Caution — protection demand is picking up",
+                "interpretation": (
+                    f"Spot VIX at {level:.2f} is elevated (20–25). "
+                    "Option premiums are richer and equity breakouts can become less reliable."
+                ),
+            }
+        if level < 30:
+            return {
+                "name": "High fear",
+                "color": "#d35400",
+                "lean": "Risk-off pressure — markets pricing larger downside swings",
+                "interpretation": (
+                    f"Spot VIX at {level:.2f} signals high fear (25–30). "
+                    "This typically accompanies stress, hedging demand, and weaker risk appetite."
+                ),
+            }
+        return {
+            "name": "Extreme",
+            "color": "#c0392b",
+            "lean": "Crisis-style volatility — defensive posture dominates",
+            "interpretation": (
+                f"Spot VIX at {level:.2f} is extreme (≥30). "
+                "The options market is pricing very large near-term moves; treat equity risk as elevated."
+            ),
+        }
+
+    # Proxy path (VIXY): use recent percentile so ETF price levels are not misread as spot VIX.
+    percentile = float((closes <= level).mean() * 100) if not closes.empty else 50.0
+    if percentile < 25:
+        return {
+            "name": "Calm (proxy)",
+            "color": "#1a7f4e",
+            "lean": "Relative calm vs recent VIXY history",
+            "interpretation": (
+                f"VIXY proxy at {level:.2f} is low vs its recent range ({percentile:.0f}th percentile). "
+                "This is not spot VIX, but relatively quiet futures-vol pricing."
+            ),
+        }
+    if percentile < 55:
+        return {
+            "name": "Normal (proxy)",
+            "color": "#5a9e6f",
+            "lean": "Typical volatility proxy reading",
+            "interpretation": (
+                f"VIXY proxy at {level:.2f} sits mid-range historically ({percentile:.0f}th percentile)."
+            ),
+        }
+    if percentile < 75:
+        return {
+            "name": "Elevated (proxy)",
+            "color": "#c9a227",
+            "lean": "Vol proxy warming — caution rising",
+            "interpretation": (
+                f"VIXY proxy at {level:.2f} is elevated vs recent history ({percentile:.0f}th percentile)."
+            ),
+        }
+    if percentile < 90:
+        return {
+            "name": "High fear (proxy)",
+            "color": "#d35400",
+            "lean": "Stress building in the vol proxy",
+            "interpretation": (
+                f"VIXY proxy at {level:.2f} is high vs recent history ({percentile:.0f}th percentile)."
+            ),
+        }
+    return {
+        "name": "Extreme (proxy)",
+        "color": "#c0392b",
+        "lean": "Severe stress in the vol proxy",
+        "interpretation": (
+            f"VIXY proxy at {level:.2f} is near the top of its recent range ({percentile:.0f}th percentile)."
+        ),
+    }

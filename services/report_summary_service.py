@@ -78,6 +78,87 @@ DISCLAIMER: This is an analytical synthesis, not investment advice."""
     }
 
 
+def build_etf_directional_summary(ticker: str) -> dict[str, Any]:
+    """Technical + options only synthesis for index ETF market reads (no fundamentals)."""
+    quote = get_quote_summary(ticker)
+    price = quote.get("price")
+
+    technical_analysis = _safe_text(get_written_technical_analysis, ticker)
+    technical_label = get_technical_trend_label(technical_analysis)
+    technical = _score_technical(technical_label, technical_analysis)
+
+    options_kpis = get_options_kpis(ticker)
+    options = _score_options(options_kpis, price)
+
+    score = float(technical["score"]) + float(options["score"])
+    direction, color, opinion = overall_direction_etf(score)
+    stance = _investment_stance(direction, score)
+
+    narrative = f"""ETF MARKET SNAPSHOT — {ticker}
+
+Current price: {_format_price(price)}
+Overall direction: {direction}
+Signal color: {color.upper()}
+Composite score (Technical + Options): {score:+.1f}
+Technical score: {float(technical['score']):+.1f} ({technical['label']})
+Options score: {float(options['score']):+.1f} ({options['label']})
+Stance: {stance}
+
+Bottom line:
+{opinion}
+
+Technical takeaway:
+{technical["takeaway"]}
+
+Options takeaway:
+{options["takeaway"]}
+
+DISCLAIMER: Analytical synthesis only — not investment advice."""
+
+    return {
+        "ticker": ticker.upper(),
+        "price": price,
+        "direction": direction,
+        "color": color,
+        "score": score,
+        "stance": stance,
+        "opinion": opinion,
+        "technical": technical,
+        "options": options,
+        "narrative": narrative,
+    }
+
+
+def overall_direction_etf(score: float) -> tuple[str, str, str]:
+    """Direction thresholds for ETF tech+options composites (typical range about -2 to +2)."""
+    if score >= 1.0:
+        return (
+            GOING_UP,
+            "green",
+            "The ETF lean is bullish: technical structure and/or options positioning favor upside.",
+        )
+    if score <= -1.0:
+        return (
+            GOING_DOWN,
+            "red",
+            "The ETF lean is bearish: weak technicals and/or defensive options positioning favor downside risk.",
+        )
+    return (
+        SIDEWAYS,
+        "yellow",
+        "The ETF lean is mixed/sideways. Wait for cleaner confirmation from price or options flow.",
+    )
+
+
+def _investment_stance(direction: str, score: float) -> str:
+    """Plain-language invest / wait / avoid lean from the composite."""
+    if direction == GOING_UP:
+        return f"Lean: consider long exposure (composite {score:+.1f})"
+    if direction == GOING_DOWN:
+        return f"Lean: avoid new longs / favor defense (composite {score:+.1f})"
+    return f"Lean: wait — no clear edge yet (composite {score:+.1f})"
+
+
 def verify_going_up_symbols(symbols: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
     """Run summary reports for symbols and return (rows, going_up_tickers)."""
     rows: list[dict[str, Any]] = []
@@ -200,16 +281,20 @@ def _score_options(kpis: dict, price: float | None) -> dict:
     iv_rank = kpis.get("IV Rank")
     max_pain = kpis.get("Max Pain")
 
+    primary_exp = kpis.get("Primary Expiration")
+    horizon = f" near-term expiry {primary_exp}" if primary_exp else " nearest listed expiry (~30-day lean)"
     if put_call is not None:
         if put_call < 0.8:
             score += 0.5
-            notes.append(f"put/call ratio is call-leaning at {put_call:.2f}")
+            notes.append(f"near-term put/call{horizon} is call-leaning at {put_call:.2f}")
         elif put_call > 1.2:
             score -= 0.5
-            notes.append(f"put/call ratio is defensive at {put_call:.2f}")
+            notes.append(f"near-term put/call{horizon} is defensive at {put_call:.2f}")
         else:
-            notes.append(f"put/call ratio is balanced at {put_call:.2f}")
-
+            notes.append(
+                f"near-term put/call{horizon} is balanced at {put_call:.2f} "
+                "(far-dated LEAPS ratios are ignored for this lean)"
+            )
     if price and max_pain:
         distance = (max_pain - price) / price
         if distance > 0.02:

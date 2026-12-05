@@ -181,10 +181,11 @@ def _render_symbol_selector(available_tickers: list[str], main_section: str) -> 
                 label_visibility="collapsed",
             )
             st.session_state.selected_ticker = st.session_state.sidebar_ticker
+            st.caption("Use **Symbol Dashboard** for this ticker; **Market Snapshot** is for index ETFs.")
 
         st.caption(f"Active: **{st.session_state.selected_ticker}**")
     if main_section != "Home Dashboard" and not custom_symbol:
-        st.caption("Suggested symbols are available on the Home Dashboard.")
+        st.caption("Suggested symbols are available under Home Dashboard → Symbol Dashboard.")
 
 
 def _apply_education_nav_pending() -> None:

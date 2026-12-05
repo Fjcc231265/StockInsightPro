@@ -34,6 +34,10 @@ MAIN_SECTIONS = [
 
 # Submenus keyed by main section
 SUBMENUS = {
+    "Home Dashboard": [
+        "Market Snapshot",
+        "Symbol Dashboard",
+    ],
     "Market & Sector Analysis": [
         "Market overview",
         "Sector performance",

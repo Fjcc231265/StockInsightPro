@@ -7,6 +7,7 @@ import streamlit as st
 from services.report_summary_service import build_summary_report
 from ui.components.page_router import render_submenu_page
 from utils.constants import COLORS
+from utils.helpers import metric_score_delta
 
 
 def render(submenu: str) -> None:
@@ -36,11 +37,26 @@ def _ai_summary_report(ticker: str) -> None:
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        st.metric("Technical takeaway", report["technical"]["label"].title(), _score_delta(report["technical"]["score"]))
+        st.metric(
+            "Technical takeaway",
+            report["technical"]["label"].title(),
+            metric_score_delta(report["technical"]["score"]),
+            delta_color="normal",
+        )
     with col2:
-        st.metric("Fundamental takeaway", report["fundamental"]["label"], _score_delta(report["fundamental"]["score"]))
+        st.metric(
+            "Fundamental takeaway",
+            report["fundamental"]["label"],
+            metric_score_delta(report["fundamental"]["score"]),
+            delta_color="normal",
+        )
     with col3:
-        st.metric("Options takeaway", report["options"]["label"], _score_delta(report["options"]["score"]))
+        st.metric(
+            "Options takeaway",
+            report["options"]["label"],
+            metric_score_delta(report["options"]["score"]),
+            delta_color="normal",
+        )
 
     st.markdown("#### Rationale")
     for rationale in report["rationales"]:
@@ -74,9 +90,6 @@ def _render_direction_badge(direction: str, color: str, score: float) -> None:
         unsafe_allow_html=True,
     )
 
-
-def _score_delta(score: float) -> str:
-    return f"{score:+.1f}"
 
 
 def _export_placeholder(ticker: str) -> None:

@@ -10,13 +10,22 @@ from utils.helpers import change_color_class, format_currency, format_large_numb
 
 
 def render_metric_card(
-    label: str, value: str, delta: Optional[str] = None, delta_value: float = 0
+    label: str,
+    value: str,
+    delta: Optional[str] = None,
+    delta_value: float = 0,
+    secondary_delta: Optional[str] = None,
+    secondary_delta_value: float = 0,
 ) -> None:
-    """Render a styled KPI metric card."""
-    delta_class = change_color_class(delta_value)
-    delta_html = ""
+    """Render a styled KPI metric card, optionally with day + YTD deltas."""
+    delta_parts: list[str] = []
     if delta:
-        delta_html = f'<div class="delta {delta_class}">{delta}</div>'
+        delta_parts.append(f'<div class="delta {change_color_class(delta_value)}">{delta}</div>')
+    if secondary_delta:
+        delta_parts.append(
+            f'<div class="delta {change_color_class(secondary_delta_value)}">{secondary_delta}</div>'
+        )
+    delta_html = "".join(delta_parts)
 
     st.markdown(
         f"""

@@ -24,6 +24,7 @@ from services.education_service import (
 )
 from services.market_data_service import get_quote_summary, get_sector_performance
 from services.options_data_service import get_options_chain
+from utils.helpers import metric_score_delta
 from services.trading_tutor_service import (
     build_trading_tutor_report,
     build_tutor_action_plan,
@@ -1507,7 +1508,13 @@ def _render_tutor_regime_dialogue(report: dict) -> tuple[str, str]:
     with metric2:
         st.metric("Confidence", confidence)
     with metric3:
-        st.metric("Evidence score", f"{score:+d}")
+        evidence_label = "Risk-on lean" if score > 0 else "Risk-off lean" if score < 0 else "Balanced"
+        st.metric(
+            "Evidence score",
+            evidence_label,
+            metric_score_delta(float(score), decimals=0),
+            delta_color="normal",
+        )
     with metric4:
         st.metric("Symbol", str(report.get("ticker", "—")))
 
@@ -1907,7 +1914,13 @@ def _render_tutor_regime_conclusion(report: dict) -> None:
     with rcol2:
         st.metric("Confidence", confidence)
     with rcol3:
-        st.metric("Regime score", f"{score:+d}")
+        regime_label = "Risk-on lean" if score > 0 else "Risk-off lean" if score < 0 else "Balanced"
+        st.metric(
+            "Regime score",
+            regime_label,
+            metric_score_delta(float(score), decimals=0),
+            delta_color="normal",
+        )
 
     _render_tutor_suggestion(_regime_score_takeaway(score, confidence, primary))
 

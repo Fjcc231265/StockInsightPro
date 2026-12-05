@@ -49,10 +49,15 @@ def render(submenu: str) -> None:
     )
 
 
+def render_full_technical_price_analysis(ticker: str, key_suffix: str = "price_chart") -> None:
+    """Public entry point: same chart + written analysis used in Technical Analysis."""
+    _render_timeframe_price_chart(ticker, key_suffix)
+    _render_written_technical_analysis(ticker)
+
+
 def _price_chart(ticker: str) -> None:
     """Price chart submenu."""
-    _render_timeframe_price_chart(ticker, "price_chart")
-    _render_written_technical_analysis(ticker)
+    render_full_technical_price_analysis(ticker, key_suffix="price_chart")
 
 
 def _moving_averages(ticker: str) -> None:

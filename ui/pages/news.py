@@ -1,5 +1,7 @@
 """News & Sentiment page."""
 
+from __future__ import annotations
+
 import streamlit as st
 
 from ui.components.charts import sentiment_gauge
@@ -19,7 +21,7 @@ def render(submenu: str) -> None:
     ticker = st.session_state.selected_ticker
     handlers = {
         "Latest news": lambda: _latest_news(ticker),
-        "Sentiment score": _sentiment_score,
+        "Sentiment score": lambda: _sentiment_score(ticker),
         "Insider transactions": lambda: _insider_transactions(ticker),
         "Key risks": _key_risks,
         "Market catalysts": _catalysts,
@@ -33,9 +35,17 @@ def render(submenu: str) -> None:
     )
 
 
-def _latest_news(ticker: str) -> None:
+def _latest_news(ticker: str, *, key_suffix: str = "") -> None:
     """Recent news with sentiment badges."""
-    limit = st.slider("Number of recent headlines", min_value=5, max_value=30, value=12, step=5)
+    slider_key = f"news_headline_limit_{ticker}{('_' + key_suffix) if key_suffix else ''}"
+    limit = st.slider(
+        "Number of recent headlines",
+        min_value=5,
+        max_value=30,
+        value=12,
+        step=5,
+        key=slider_key,
+    )
     news = get_news_items(ticker, limit=limit)
     summary = get_news_sentiment_summary(ticker, limit=limit)
 
@@ -46,10 +56,10 @@ def _latest_news(ticker: str) -> None:
         _render_news_card(row)
 
 
-def _sentiment_score() -> None:
+def _sentiment_score(ticker: str | None = None) -> None:
     """Sentiment breakdown and gauge."""
-    ticker = st.session_state.selected_ticker
-    summary = get_news_sentiment_summary(ticker, limit=20)
+    symbol = ticker or st.session_state.selected_ticker
+    summary = get_news_sentiment_summary(symbol, limit=20)
     live_scores = [
         {"Source": "Recent News Composite", "Score": summary["composite"], "Trend": _sentiment_trend(summary["composite"])},
         {"Source": "Positive Headlines", "Score": summary["positive"], "Trend": "count"},
@@ -62,6 +72,18 @@ def _sentiment_score() -> None:
     with col2:
         st.caption(f"Source: {summary['source']}")
         st.dataframe(live_scores, use_container_width=True, hide_index=True)
+
+
+def render_full_news_sentiment_analysis(ticker: str, *, key_suffix: str = "") -> None:
+    """Public entry: same news + sentiment views used under News & Sentiment (ETF-friendly)."""
+    st.markdown("##### Sentiment score")
+    _sentiment_score(ticker)
+
+    st.markdown("##### Latest news")
+    _latest_news(ticker, key_suffix=key_suffix or "full")
+
+    st.markdown("##### AI news & sentiment summary")
+    _ai_summary(ticker)
 
 
 def _insider_transactions(ticker: str) -> None:

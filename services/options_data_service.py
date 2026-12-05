@@ -82,6 +82,8 @@ def _unavailable_kpis(reason: str) -> dict:
         "IV Rank": None,
         "30D IV": None,
         "Max Pain": None,
+        "Primary Expiration": None,
+        "Days To Primary Expiration": None,
         "Source": "Unavailable",
         "Error": reason,
     }
@@ -124,7 +126,8 @@ def get_options_kpis(ticker: str) -> dict:
     if live_options is None:
         return _unavailable_kpis(_options_unavailable_reason(ticker))
 
-    primary = _primary_expiration_options(live_options)
+    primary_expiration = _primary_expiration(live_options)
+    primary = live_options[live_options["Expiration"] == primary_expiration].copy()
     call_oi = primary.loc[primary["Type"] == "call", "Open Interest"].fillna(0).sum()
     put_oi = primary.loc[primary["Type"] == "put", "Open Interest"].fillna(0).sum()
     put_call_ratio = float(put_oi / call_oi) if call_oi else 0
@@ -133,11 +136,15 @@ def get_options_kpis(ticker: str) -> dict:
     iv_rank = _percent_rank(atm_iv, iv_values)
     thirty_day_iv = _term_iv_nearest_days(live_options, 30)
     max_pain = _calculate_max_pain(primary)
+    snapshot_date = live_options["Date"].dropna().max()
+    days_to_primary = int((primary_expiration - snapshot_date).days) if snapshot_date is not None else None
     return {
         "Put/Call Ratio": round(put_call_ratio, 2),
         "IV Rank": round(iv_rank, 2),
         "30D IV": round(thirty_day_iv * 100, 2),
         "Max Pain": round(max_pain, 2),
+        "Primary Expiration": primary_expiration.strftime("%Y-%m-%d"),
+        "Days To Primary Expiration": days_to_primary,
         "Source": live_options.attrs["source"],
         "Snapshot Date": live_options.attrs.get("snapshot_date", "Unknown"),
     }
@@ -188,11 +195,15 @@ def get_put_call_ratio_history(ticker: str | None = None) -> pd.DataFrame:
         lambda row: float(row.get("put", 0) / row.get("call", 0)) if row.get("call", 0) else 0,
         axis=1,
     )
-    ratio = pd.DataFrame(
-        {
-            "Date": by_expiry["Expiration"].dt.strftime("%Y-%m-%d"),
-            "Put/Call Ratio": by_expiry["Put/Call Ratio"].round(2),
-        }
+    ratio = (
+        pd.DataFrame(
+            {
+                "Date": by_expiry["Expiration"].dt.strftime("%Y-%m-%d"),
+                "Put/Call Ratio": by_expiry["Put/Call Ratio"].round(2),
+            }
+        )
+        .sort_values("Date")
+        .reset_index(drop=True)
     )
     return _format_source(ratio, live_options.attrs["source"], live_options.attrs.get("snapshot_date"))
 

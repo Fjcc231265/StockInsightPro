@@ -236,6 +236,120 @@ def sentiment_gauge(score: float) -> go.Figure:
     return fig
 
 
+def vix_fear_gauge(
+    level: float,
+    *,
+    title: str = "VIX / volatility",
+    bar_color: str | None = None,
+    axis_min: float = 10.0,
+    axis_max: float | None = None,
+    relative: bool = False,
+) -> go.Figure:
+    """
+    Thermometer gauge for fear/volatility.
+    Low readings lean green (calm); higher readings lean red (stress).
+    """
+    value = float(level)
+    if relative:
+        lo, hi = 0.0, 100.0
+        steps = [
+            dict(range=[0, 25], color="#d8f3e3"),
+            dict(range=[25, 55], color="#e8f5e0"),
+            dict(range=[55, 75], color="#f7efd2"),
+            dict(range=[75, 90], color="#f8d9c4"),
+            dict(range=[90, 100], color="#f5c6c2"),
+        ]
+        number_suffix = " pct"
+    else:
+        hi = float(axis_max) if axis_max is not None else max(40.0, min(80.0, value * 1.35 + 5.0))
+        lo = float(axis_min)
+        steps = [
+            dict(range=[lo, 15], color="#d8f3e3"),
+            dict(range=[15, 20], color="#e8f5e0"),
+            dict(range=[20, 25], color="#f7efd2"),
+            dict(range=[25, 30], color="#f8d9c4"),
+            dict(range=[30, hi], color="#f5c6c2"),
+        ]
+        number_suffix = ""
+
+    fig = go.Figure(
+        go.Indicator(
+            mode="gauge+number",
+            value=value,
+            number=dict(suffix=number_suffix, font=dict(size=42, color=bar_color or COLORS["primary"])),
+            title=dict(text=title, font=dict(size=14, color=COLORS["primary"])),
+            gauge=dict(
+                axis=dict(range=[lo, hi], tickwidth=1),
+                bar=dict(color=bar_color or COLORS["secondary"], thickness=0.28),
+                bgcolor="white",
+                borderwidth=1,
+                bordercolor="#d8dee6",
+                steps=steps,
+                threshold=dict(
+                    line=dict(color=COLORS["primary"], width=3),
+                    thickness=0.8,
+                    value=value,
+                ),
+            ),
+        )
+    )
+    fig.update_layout(height=300, margin=dict(l=30, r=30, t=60, b=20), paper_bgcolor="white")
+    return fig
+
+
+def vix_regime_history_chart(
+    df: pd.DataFrame,
+    *,
+    title: str = "VIX history with fear zones",
+    spot_zones: bool = True,
+) -> go.Figure:
+    """Line chart of VIX (or proxy) with optional calm→fear horizontal bands."""
+    frame = df.copy()
+    if "Date" not in frame.columns or "Close" not in frame.columns:
+        return go.Figure()
+
+    y_min = min(10.0, float(frame["Close"].min()) * 0.92)
+    y_max = max(35.0, float(frame["Close"].max()) * 1.08)
+    fig = go.Figure()
+    if spot_zones:
+        fig.add_hrect(y0=10, y1=15, fillcolor="#1a7f4e", opacity=0.12, line_width=0, annotation_text="Calm", annotation_position="left")
+        fig.add_hrect(y0=15, y1=20, fillcolor="#5a9e6f", opacity=0.10, line_width=0)
+        fig.add_hrect(y0=20, y1=25, fillcolor="#c9a227", opacity=0.12, line_width=0, annotation_text="Elevated", annotation_position="left")
+        fig.add_hrect(y0=25, y1=30, fillcolor="#d35400", opacity=0.12, line_width=0)
+        fig.add_hrect(y0=30, y1=y_max, fillcolor="#c0392b", opacity=0.12, line_width=0, annotation_text="Extreme", annotation_position="left")
+        y_min = 10.0
+
+    fig.add_trace(
+        go.Scatter(
+            x=frame["Date"],
+            y=frame["Close"],
+            mode="lines",
+            name="Level",
+            line=dict(color=COLORS["primary"], width=2.5),
+            hovertemplate="%{x|%Y-%m-%d}<br>Level: %{y:.2f}<extra></extra>",
+        )
+    )
+    latest = frame.iloc[-1]
+    latest_level = float(latest["Close"])
+    marker_color = COLORS["negative"] if (spot_zones and latest_level >= 25) else COLORS["accent"]
+    fig.add_trace(
+        go.Scatter(
+            x=[latest["Date"]],
+            y=[latest_level],
+            mode="markers+text",
+            name="Now",
+            marker=dict(size=11, color=marker_color),
+            text=[f"{latest_level:.1f}"],
+            textposition="top center",
+            showlegend=False,
+        )
+    )
+    fig.update_layout(**_base_layout(title, height=360))
+    fig.update_yaxes(title_text="Level", range=[y_min, y_max])
+    fig.update_xaxes(title_text="")
+    return fig
+
+
 def comparison_bar_chart(df: pd.DataFrame, metric: str) -> go.Figure:
     """Grouped bar chart for stock comparison."""
     fig = go.Figure(go.Bar(x=df["Ticker"], y=df[metric], marker_color=COLORS["secondary"]))

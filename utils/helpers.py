@@ -40,3 +40,14 @@ def change_color_class(value: float) -> str:
     if value < 0:
         return "negative"
     return "neutral"
+
+
+def metric_score_delta(score: float, decimals: int = 1) -> str | None:
+    """
+    Numeric delta for st.metric so Streamlit arrows/colors follow the sign:
+    negative → red ↓, positive → green ↑. Returns None at ~0 (no fake ↑).
+    """
+    value = float(score)
+    if abs(value) < 1e-9:
+        return None
+    return f"{value:+.{decimals}f}"

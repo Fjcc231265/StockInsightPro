@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from ui.components.cards import render_metric_card
@@ -63,9 +64,18 @@ def _render_options_kpis(ticker: str) -> None:
         render_metric_card("30D IV", _format_optional_metric(kpis["30D IV"], suffix="%"))
     with cols[3]:
         render_metric_card("Max Pain", _format_optional_metric(kpis["Max Pain"], prefix="$"))
+    primary_exp = kpis.get("Primary Expiration")
+    days_to_primary = kpis.get("Days To Primary Expiration")
+    horizon_bits = []
+    if primary_exp:
+        horizon_bits.append(f"near-term expiry {primary_exp}")
+    if days_to_primary is not None:
+        horizon_bits.append(f"{days_to_primary}d to expiry")
+    horizon_text = " · ".join(horizon_bits) if horizon_bits else "near-term (nearest listed expiration)"
     st.caption(
         f"Options source: {kpis.get('Source', 'Unknown')}"
         + (f" · Snapshot: {kpis['Snapshot Date']}" if kpis.get("Snapshot Date") else "")
+        + f" · Headline put/call & max pain: {horizon_text}"
     )
     if kpis.get("Error"):
         st.warning(kpis["Error"])
@@ -79,6 +89,9 @@ def _render_options_kpi_explanations(ticker: str, kpis: dict) -> None:
     iv_rank = kpis["IV Rank"]
     iv_30d = kpis["30D IV"]
     max_pain = kpis["Max Pain"]
+    primary_exp = kpis.get("Primary Expiration") or "nearest listed expiration"
+    days_to_primary = kpis.get("Days To Primary Expiration")
+    days_text = f" (~{days_to_primary} days)" if days_to_primary is not None else ""
     quote = get_quote_summary(ticker)
     has_live_spot = not str(quote.get("price_source", "")).startswith("Mock")
     spot_price = quote["price"] if has_live_spot else None
@@ -88,17 +101,20 @@ def _render_options_kpi_explanations(ticker: str, kpis: dict) -> None:
     with st.expander("How to read these options indicators", expanded=True):
         st.markdown(
             f"""
+            **Horizon for this lean: next ~30 days**  
+            The headline Put/Call and Max Pain cards use the **nearest listed expiration** (`{primary_exp}`{days_text}), not distant LEAPS. A put/call of 6 on a far date (e.g. Feb 2027) does **not** override this near-term read — far expirations often hold structural hedges and LEAPS OI that are not a 30-day directional bet.
+
             **Put/Call Ratio: {_format_optional_metric(put_call)} — {_put_call_regime(put_call)}**  
-            Compares put open interest to call open interest. Below `0.70` is usually call-heavy / bullish, `0.70-1.00` is neutral, above `1.00` is bearish, and above `1.30` can indicate fear or heavy hedging.
+            Near-term put OI ÷ call OI on `{primary_exp}`. Below `0.70` is usually call-heavy / bullish, `0.70-1.00` is neutral, above `1.00` is bearish, and above `1.30` can indicate fear or heavy hedging **for that near expiry**.
 
             **IV Rank: {_format_optional_metric(iv_rank, suffix="%")} — {_iv_rank_regime(iv_rank)}**  
             Measures where current implied volatility sits versus its recent range. `0-20` suggests cheap options, `20-50` normal, `50-80` expensive, and `80+` very expensive / fear.
 
             **30D IV: {_format_optional_metric(iv_30d, suffix="%")}**  
-            This is the market's annualized implied volatility around the 30-day area. Higher values mean the options market is pricing a larger move. { _expected_move_text(expected_move) }
+            This is the market's annualized implied volatility around the 30-day area. Higher values mean the options market is pricing a larger move over roughly the next month. { _expected_move_text(expected_move) }
 
             **Max Pain: {_format_optional_metric(max_pain, prefix="$")}**  
-            Max pain is the strike where total option-buyer payout would be lowest for the selected expiration. It is **not** a consensus forecast, but it can act like a potential magnet or pinning zone near expiration. { _max_pain_gap_text(max_pain_gap) }
+            Max pain for `{primary_exp}` — the strike where total option-buyer payout would be lowest at that near expiration. It is **not** a consensus forecast, but it can act like a potential magnet near expiry. { _max_pain_gap_text(max_pain_gap) }
             """
         )
 
@@ -183,14 +199,20 @@ def _render_ai_panel(ticker: str, focus: str) -> None:
     max_pain_gap = ((max_pain - price) / price) * 100 if price else 0
     directional_read = _options_directional_read(put_call, max_pain_gap)
 
+    primary_exp = kpis.get("Primary Expiration") or "nearest expiration"
+    days_to_primary = kpis.get("Days To Primary Expiration")
+    days_bit = f", ~{days_to_primary}d" if days_to_primary is not None else ""
     st.markdown("#### AI Market Interpretation")
     st.info(
-        f"**Options market read:** {directional_read}\n\n"
+        f"**Options market read (next ~30 days):** {directional_read}\n\n"
         f"- Current focus: {focus}\n"
         f"- Spot reference: ${price:.2f}\n"
-        f"- Max pain: ${max_pain:.2f} ({max_pain_gap:+.2f}% vs spot)\n"
-        f"- Put/call ratio: {put_call:.2f}\n"
+        f"- Near-term expiration used: {primary_exp}{days_bit}\n"
+        f"- Max pain (that expiry): ${max_pain:.2f} ({max_pain_gap:+.2f}% vs spot)\n"
+        f"- Put/call ratio (that expiry): {put_call:.2f}\n"
         f"- Approx. 30D expected move: ${expected_move:.2f} ({iv_30d:.2f}% annualized IV)\n\n"
+        "Far-dated expirations (LEAPS) can show very high put/call ratios from structural hedges; "
+        "those do not by themselves define this near-term lean.\n\n"
         f"Source: {kpis.get('Source', 'Unknown')}"
     )
 
@@ -208,8 +230,8 @@ def _options_directional_read(put_call: float, max_pain_gap: float) -> str:
     return "Cautious but mixed. Max pain is below spot, while put/call positioning is not strongly bearish."
 
 
-def _options_chain(ticker: str) -> None:
-    """Options chain placeholder view."""
+def _options_chain(ticker: str, *, show_kpis: bool = True, show_ai: bool = True) -> None:
+    """Options chain view."""
     load_key = f"load_options_chain_{ticker}"
     if not st.session_state.get(load_key):
         st.info(
@@ -221,14 +243,16 @@ def _options_chain(ticker: str) -> None:
             st.rerun()
         return
 
-    _render_options_kpis(ticker)
+    if show_kpis:
+        _render_options_kpis(ticker)
     chain = get_options_chain(ticker)
     st.markdown("#### Options Chain Snapshot")
     _render_source_caption(chain)
     if not _has_options_data(chain):
         return
     st.dataframe(chain, use_container_width=True, hide_index=True)
-    _render_ai_panel(ticker, "surface liquidity and strike-level positioning")
+    if show_ai:
+        _render_ai_panel(ticker, "surface liquidity and strike-level positioning")
 
 
 def _open_interest(ticker: str) -> None:
@@ -308,31 +332,53 @@ def _put_call_ratio(ticker: str) -> None:
 
 
 def _render_put_call_ratio_interpretation(ratio) -> None:
-    """Explain put/call ratio by expiration."""
+    """Explain put/call ratio by expiration, separating near-term from far-dated."""
     if ratio.empty:
         st.info("No put/call ratio data is available to interpret.")
         return
 
-    nearest = ratio.iloc[0]
-    highest = ratio.loc[ratio["Put/Call Ratio"].idxmax()]
-    lowest = ratio.loc[ratio["Put/Call Ratio"].idxmin()]
+    dated = ratio.copy()
+    dated["_Expiry"] = pd.to_datetime(dated["Date"], errors="coerce")
+    dated = dated.dropna(subset=["_Expiry"]).sort_values("_Expiry")
+    if dated.empty:
+        st.info("No put/call ratio dates are available to interpret.")
+        return
+
+    nearest = dated.iloc[0]
+    highest = dated.loc[dated["Put/Call Ratio"].idxmax()]
+    lowest = dated.loc[dated["Put/Call Ratio"].idxmin()]
     latest_value = float(nearest["Put/Call Ratio"])
-    fear_expirations = ratio[ratio["Put/Call Ratio"] > 1.30]
-    bearish_expirations = ratio[(ratio["Put/Call Ratio"] > 1.00) & (ratio["Put/Call Ratio"] <= 1.30)]
-    bullish_expirations = ratio[ratio["Put/Call Ratio"] < 0.70]
+    near_cutoff = nearest["_Expiry"] + pd.Timedelta(days=45)
+    near_term = dated[dated["_Expiry"] <= near_cutoff]
+    far_dated = dated[dated["_Expiry"] > near_cutoff]
+    far_high = far_dated.loc[far_dated["Put/Call Ratio"].idxmax()] if not far_dated.empty else None
+    fear_expirations = dated[dated["Put/Call Ratio"] > 1.30]
+    bearish_expirations = dated[(dated["Put/Call Ratio"] > 1.00) & (dated["Put/Call Ratio"] <= 1.30)]
+    bullish_expirations = dated[dated["Put/Call Ratio"] < 0.70]
+
+    far_note = ""
+    if far_high is not None and float(far_high["Put/Call Ratio"]) >= 2.0:
+        far_note = (
+            f"\n- Far-dated high: **{float(far_high['Put/Call Ratio']):.2f}** on **{far_high['Date']}**. "
+            "Very high LEAPS put/call is often structural hedging / long-dated put OI — "
+            "**not** the same as a next-30-days bearish signal, and it does not override the near-term ratio used in the lean."
+        )
 
     st.info(
-        f"**Put/call by expiration read:** {_put_call_regime(latest_value)} for the nearest expiration "
-        f"(**{nearest['Date']}**, ratio **{latest_value:.2f}**).\n\n"
-        f"- Highest put/call ratio: **{float(highest['Put/Call Ratio']):.2f}** on **{highest['Date']}**. "
-        "This is the most defensive / put-heavy expiration on the curve.\n"
-        f"- Lowest put/call ratio: **{float(lowest['Put/Call Ratio']):.2f}** on **{lowest['Date']}**. "
-        "This is the most call-heavy expiration on the curve.\n"
+        f"**Near-term put/call read (~30 days):** {_put_call_regime(latest_value)} on the nearest expiration "
+        f"(**{nearest['Date']}**, ratio **{latest_value:.2f}**). "
+        "This is the ratio that feeds the headline options lean.\n\n"
+        f"- Highest put/call on the whole curve: **{float(highest['Put/Call Ratio']):.2f}** on **{highest['Date']}**.\n"
+        f"- Lowest put/call on the whole curve: **{float(lowest['Put/Call Ratio']):.2f}** on **{lowest['Date']}**.\n"
+        f"- Near-term expirations (≤45d from nearest): **{len(near_term)}**; "
+        f"far-dated: **{len(far_dated)}**.\n"
         f"- Expiration mix: **{len(bullish_expirations)} bullish/call-heavy**, "
         f"**{len(bearish_expirations)} bearish/put-heavy**, "
-        f"**{len(fear_expirations)} fear/heavy-hedging**.\n\n"
-        "Interpretation note: a rising put/call ratio into an expiration usually points to more downside hedging or caution. "
-        "A low ratio usually points to call demand or bullish speculation. It should be read together with open interest strikes, IV, and catalysts."
+        f"**{len(fear_expirations)} fear/heavy-hedging**."
+        f"{far_note}\n\n"
+        "Interpretation note: the directional options lean is for the **next ~30 days**, driven by the nearest expiry "
+        "and 30D IV — not by distant LEAPS. A rising near-term put/call points to downside hedging or caution soon; "
+        "a far-dated spike (e.g. 6.0 in 2027) can coexist with a neutral near-term tape."
     )
 
 
@@ -495,18 +541,23 @@ def _gamma_peak_text(label: str, row) -> str:
     )
 
 
-def _max_pain(ticker: str) -> None:
-    """Max pain placeholder."""
+def _max_pain(ticker: str, *, show_kpis: bool = True, show_ai: bool = True) -> None:
+    """Max pain view for the near-term / primary expiration."""
     kpis = get_options_kpis(ticker)
     oi = get_open_interest_by_strike(ticker)
-    _render_options_kpis(ticker)
+    if show_kpis:
+        _render_options_kpis(ticker)
     _render_source_caption(oi)
     if not _has_options_data(oi) or kpis.get("Max Pain") is None:
         return
+    primary_exp = kpis.get("Primary Expiration")
+    if primary_exp:
+        st.caption(f"Max pain map uses near-term expiration **{primary_exp}** (same horizon as headline put/call).")
     st.plotly_chart(max_pain_chart(oi, kpis["Max Pain"], ticker), use_container_width=True)
     _render_max_pain_interpretation(ticker, oi, kpis["Max Pain"])
     st.dataframe(oi, use_container_width=True, hide_index=True)
-    _render_ai_panel(ticker, "expiration pinning and max-pain magnet risk")
+    if show_ai:
+        _render_ai_panel(ticker, "expiration pinning and max-pain magnet risk")
 
 
 def _render_max_pain_interpretation(ticker: str, oi, max_pain: float) -> None:
@@ -531,22 +582,38 @@ def _render_max_pain_interpretation(ticker: str, oi, max_pain: float) -> None:
         f"- Total call open interest: **{int(call_total):,} contracts**.\n"
         f"- Total put open interest: **{int(put_total):,} contracts**.\n"
         f"- Put/call open-interest ratio: **{put_call_oi:.2f}**.\n\n"
-        "Interpretation note: max pain is the strike where total option-buyer payout would be lowest at expiration. "
-        "It can act like a potential pinning or magnet zone when expiration is close and open interest is large. "
-        "It is **not** a consensus price target or guaranteed forecast for the next 30 days."
+        "Interpretation note: max pain is for the **near-term / primary expiration** used in the headline lean. "
+        "It can act like a pinning or magnet zone when that expiry is close and open interest is large. "
+        "It is **not** a consensus price target, and it is not driven by far-dated LEAPS put/call ratios."
     )
+
+
+def render_full_options_analysis(ticker: str) -> None:
+    """Full options read once: KPIs + AI, then chain / put-call curve / max pain without repeating the summary."""
+    st.markdown("##### Options KPIs & AI conclusions")
+    _ai_conclusions(ticker)
+
+    st.markdown("##### Options chain")
+    _options_chain(ticker, show_kpis=False, show_ai=False)
+
+    st.markdown("##### Put/Call ratio by expiration")
+    _put_call_ratio(ticker)
+
+    st.markdown("##### Max Pain (near-term expiration)")
+    _max_pain(ticker, show_kpis=False, show_ai=False)
 
 
 def _ai_conclusions(ticker: str) -> None:
     """Consolidated options conclusion."""
     _render_options_kpis(ticker)
-    _render_ai_panel(ticker, "overall directional message from options positioning")
+    _render_ai_panel(ticker, "overall near-term (~30 day) directional message from options positioning")
     st.markdown(
         """
         **How to use this read**
-        - Max pain and open-interest clusters can act like magnets near expiration.
-        - Put/call ratio helps identify whether positioning is call-heavy, put-heavy, or balanced.
-        - Implied volatility defines the market's expected move, not guaranteed direction.
-        - Use this with the earnings calendar and news catalyst views before acting.
+        - This lean is for the **next ~30 days**, using the nearest listed expiration + 30D IV.
+        - Far-dated / LEAPS put/call spikes (e.g. 2027) are often structural hedges — they do not redefine the near-term lean alone.
+        - Max pain and open-interest clusters can act like magnets near that near expiration.
+        - Near-term put/call shows whether positioning is call-heavy, put-heavy, or balanced for that horizon.
+        - Implied volatility defines the market's expected move size, not guaranteed direction.
         """
     )

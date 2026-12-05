@@ -124,7 +124,12 @@ def _latest_earnings_release(ticker: str) -> None:
     with cols[1]:
         st.metric("Estimated EPS", _format_eps(release.get("estimated_eps")))
     with cols[2]:
-        st.metric("EPS Surprise", _format_eps(surprise_value), _format_percent_value(surprise_pct))
+        st.metric(
+            "EPS Surprise",
+            _format_eps(surprise_value),
+            None if surprise_pct is None else f"{float(surprise_pct):+.2f}%",
+            delta_color="normal",
+        )
     with cols[3]:
         st.metric("Report Time", str(release.get("report_time", "Unknown")).title())
 

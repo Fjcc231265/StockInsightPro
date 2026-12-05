@@ -67,7 +67,7 @@ main_section, submenu = render_sidebar()
 
 # ── Main content router ─────────────────────────────────────────────────────────
 PAGE_REGISTRY = {
-    "Home Dashboard": (home.render, False),
+    "Home Dashboard": (home.render, True),
     "Market & Sector Analysis": (market_sector.render, True),
     "Technical Analysis": (technical.render, True),
     "Fundamental Analysis": (fundamental.render, True),

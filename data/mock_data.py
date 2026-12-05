@@ -515,11 +515,33 @@ def get_market_overview() -> pd.DataFrame:
     """Mock indices for home dashboard."""
     return pd.DataFrame(
         {
-            "Index": ["S&P 500", "NASDAQ", "DOW", "VIX"],
+            "Index": ["S&P 500 ETF", "Nasdaq 100 ETF", "Dow Jones ETF", "VIX Futures ETF"],
+            "Symbol": ["SPY", "QQQ", "DIA", "VIXY"],
             "Value": [5234.2, 16452.3, 39127.5, 14.8],
             "Change %": [0.4, 0.7, 0.2, -2.3],
+            "YTD %": [18.4, 24.1, 11.2, -12.5],
         }
     )
+
+
+def get_vix_history(periods: int = 90) -> pd.DataFrame:
+    """Synthetic spot-VIX-like series for Market Snapshot visuals."""
+    periods = max(int(periods), 20)
+    rng = np.random.default_rng(7)
+    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=periods)
+    # Mean-reverting path around a calm/normal VIX zone.
+    noise = rng.normal(0, 0.45, size=periods)
+    level = 16.0
+    values = []
+    for shock in noise:
+        level = 0.92 * level + 0.08 * 16.0 + shock
+        level = float(np.clip(level, 11.5, 32.0))
+        values.append(level)
+    frame = pd.DataFrame({"Date": dates, "Close": np.round(values, 2)})
+    frame.attrs["source"] = "Mock VIX history"
+    frame.attrs["is_spot_vix"] = True
+    frame.attrs["label"] = "VIX (mock)"
+    return frame
 
 
 def get_sector_performance() -> pd.DataFrame:

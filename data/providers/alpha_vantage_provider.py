@@ -456,7 +456,8 @@ def get_index_snapshot(label: str, item: dict[str, Any]) -> dict:
 
 def _get_index_snapshot_from_etf_proxy(label: str, symbol: str, description: str) -> dict:
     """Return the latest market snapshot from an Alpha Vantage ETF time series."""
-    history = get_price_history(symbol, periods=2, timeframe="Daily")
+    # Enough daily bars to compute year-to-date from the first close of the current year.
+    history = get_price_history(symbol, periods=280, timeframe="Daily")
     if len(history) < 2:
         raise AlphaVantageError(f"No usable ETF proxy history returned for {label} ({symbol}).")
 
@@ -470,6 +471,7 @@ def _get_index_snapshot_from_etf_proxy(label: str, symbol: str, description: str
         "Symbol": symbol,
         "Value": round(value, 2),
         "Change %": round(change_pct, 2),
+        "YTD %": _ytd_return(history),
         "Source": f"{history.attrs.get('source', 'Alpha Vantage Daily')} · {description}",
     }
 
@@ -1177,3 +1179,65 @@ def _format_optional_eps(value: str | float | int | None) -> str:
     """Format optional EPS values from provider data."""
     parsed = _parse_optional_float(value)
     return "-" if parsed is None else f"{parsed:.2f}"
+
+
+def get_vix_history(periods: int = 90) -> pd.DataFrame:
+    """
+    Return spot VIX history when INDEX_DATA supports it.
+    Falls back to VIXY ETF closes when spot VIX is unavailable.
+    """
+    try:
+        history = _get_index_history_from_index_data("VIX", periods=periods)
+        history.attrs["is_spot_vix"] = True
+        history.attrs["label"] = "VIX"
+        return history
+    except AlphaVantageError:
+        history = get_price_history("VIXY", periods=periods, timeframe="Daily")
+        frame = history[["Date", "Close"]].copy().dropna().tail(periods).reset_index(drop=True)
+        frame.attrs["source"] = history.attrs.get("source", "Alpha Vantage Daily")
+        frame.attrs["is_spot_vix"] = False
+        frame.attrs["label"] = "VIXY (VIX futures ETF proxy)"
+        return frame
+
+
+def _get_index_history_from_index_data(symbol: str, periods: int = 90) -> pd.DataFrame:
+    """Parse Alpha Vantage INDEX_DATA into a Date/Close frame."""
+    errors: list[str] = []
+    for interval in ("daily", "weekly"):
+        try:
+            data = _request({"function": "INDEX_DATA", "symbol": symbol, "interval": interval})
+        except AlphaVantageError as exc:
+            errors.append(str(exc))
+            continue
+
+        rows = data.get("data")
+        if not rows:
+            series = data.get("Time Series (Daily)", {}) or data.get("Time Series (Weekly)", {})
+            rows = [{"date": date_str, **values} for date_str, values in series.items()]
+        if not rows:
+            errors.append(f"No index rows for {symbol} ({interval}).")
+            continue
+
+        frame = pd.DataFrame(rows)
+        date_col = "date" if "date" in frame.columns else ("timestamp" if "timestamp" in frame.columns else None)
+        close_col = "close" if "close" in frame.columns else ("4. close" if "4. close" in frame.columns else None)
+        if not date_col or not close_col:
+            errors.append(f"Unexpected INDEX_DATA schema for {symbol} ({interval}).")
+            continue
+
+        out = pd.DataFrame(
+            {
+                "Date": pd.to_datetime(frame[date_col], errors="coerce"),
+                "Close": pd.to_numeric(frame[close_col], errors="coerce"),
+            }
+        ).dropna()
+        out = out.sort_values("Date").tail(periods).reset_index(drop=True)
+        if out.empty:
+            errors.append(f"Empty cleaned INDEX_DATA for {symbol} ({interval}).")
+            continue
+        out.attrs["source"] = f"Alpha Vantage INDEX_DATA ({symbol}, {interval})"
+        return out
+
+    raise AlphaVantageError(
+        f"No usable VIX index history. {' | '.join(errors[:2])}" if errors else "No usable VIX index history."
+    )
