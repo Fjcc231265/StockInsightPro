@@ -41,6 +41,9 @@ THEME_PALETTES: dict[str, dict[str, str]] = {
         "background": "#0f172a",
         "card_border": "#334155",
         "text_muted": "#94a3b8",
+        "clickable": "#60a5fa",
+        "clickable_bg": "#1e3a5f",
+        "clickable_text": "#dbeafe",
     },
     "high_contrast": {
         "primary": "#000000",
@@ -52,6 +55,9 @@ THEME_PALETTES: dict[str, dict[str, str]] = {
         "background": "#ffffff",
         "card_border": "#111827",
         "text_muted": "#374151",
+        "clickable": "#1d4ed8",
+        "clickable_bg": "#dbeafe",
+        "clickable_text": "#000000",
     },
 }
 

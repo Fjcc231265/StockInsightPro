@@ -1,4 +1,4 @@
-"""Home Dashboard: Market Snapshot and Symbol Dashboard submenus."""
+"""Market Snapshot and Symbol Dashboard pages."""
 
 from __future__ import annotations
 
@@ -14,11 +14,15 @@ from services.market_data_service import (
     get_top_movers_by_direction,
     get_vix_market_read,
 )
-from services.news_data_service import get_news_items
-from services.report_summary_service import build_etf_directional_summary
-from ui.components.cards import render_metric_card
+from services.report_summary_service import (
+    build_etf_directional_summary,
+    build_market_net_takeaway,
+    build_symbol_net_takeaway,
+)
+from ui.components.cards import render_metric_card, render_score_metric
 from ui.components.charts import price_line_chart, vix_fear_gauge, vix_regime_history_chart
 from ui.components.layout import render_panel
+from ui.pages.fundamental import render_full_fundamental_analysis
 from ui.pages.news import render_full_news_sentiment_analysis
 from ui.pages.options_intelligence import render_full_options_analysis
 from ui.pages.technical import render_full_technical_price_analysis
@@ -44,13 +48,23 @@ _DIRECTION_COLORS = {
 }
 
 
+def render_market_snapshot() -> None:
+    """Top-level Market Snapshot page."""
+    _render_market_snapshot()
+
+
+def render_symbol_dashboard() -> None:
+    """Top-level Symbol Dashboard page."""
+    _render_symbol_dashboard()
+
+
 def render(submenu: str | None = None) -> None:
-    """Route Home Dashboard submenu."""
-    selected = submenu or "Market Snapshot"
+    """Backward-compatible router for older callers."""
+    selected = submenu or st.session_state.get("main_section") or "Market Snapshot"
     if selected == "Symbol Dashboard":
-        _render_symbol_dashboard()
+        render_symbol_dashboard()
     else:
-        _render_market_snapshot()
+        render_market_snapshot()
 
 
 def _render_market_snapshot() -> None:
@@ -58,7 +72,9 @@ def _render_market_snapshot() -> None:
     st.markdown("#### Market Snapshot")
     st.caption(f"Broad market view — source: {get_market_data_status()}")
 
+    # Warm ETF daily histories for YTD cards first so the takeaway can reuse disk/memory cache.
     overview = get_market_overview()
+    _render_market_net_takeaway()
     _render_index_cards(overview)
 
     if "Source" in overview.columns:
@@ -90,8 +106,119 @@ def _render_symbol_dashboard() -> None:
     quote = get_quote_summary(ticker)
 
     st.markdown("#### Symbol Dashboard")
-    st.caption("Focused view for one ticker: quote, overview, news, and chart.")
+    st.caption(
+        "Focused view for one ticker: quote, company overview, four-pillar net takeaway, "
+        "price chart, and optional deep analysis."
+    )
     render_panel(f"Selected Symbol — {ticker}", lambda: _render_symbol_panel(ticker, quote))
+
+
+def _render_market_net_takeaway() -> None:
+    """One-screen market lean from SPY/QQQ/DIA tech+options plus VIX, before opening any card."""
+    cache_key = "home_market_net_takeaway"
+    st.markdown("##### Net market takeaway")
+    st.caption(
+        "Synthesizes technical + near-term options leans for SPY, QQQ, and DIA together with the VIX fear read — "
+        "so you can see the market message before opening any ETF."
+    )
+
+    col_load, col_refresh = st.columns([2, 1])
+    with col_load:
+        load_clicked = st.button(
+            "Build market takeaway",
+            key="home_build_market_takeaway",
+            type="primary",
+            use_container_width=True,
+        )
+    with col_refresh:
+        refresh_clicked = st.button(
+            "Refresh",
+            key="home_refresh_market_takeaway",
+            use_container_width=True,
+            disabled=cache_key not in st.session_state,
+        )
+
+    if refresh_clicked:
+        st.session_state.pop(cache_key, None)
+        # Also clear per-ETF caches so Open detail stays consistent with this takeaway.
+        for symbol in ("SPY", "QQQ", "DIA"):
+            st.session_state.pop(f"home_etf_summary_{symbol}", None)
+        st.rerun()
+
+    if load_clicked or cache_key in st.session_state:
+        if cache_key not in st.session_state:
+            status = st.empty()
+            try:
+                def _progress(message: str) -> None:
+                    status.caption(message)
+
+                status.caption("Building full market takeaway (technical + options + VIX)...")
+                takeaway = build_market_net_takeaway(progress_callback=_progress)
+                st.session_state[cache_key] = takeaway
+                # Seed ETF detail caches so Open SPY/QQQ/DIA reuse the same full synthesis.
+                for report in takeaway.get("etfs", []):
+                    ticker = str(report.get("ticker", "")).upper()
+                    if ticker and report.get("direction") != "Unavailable":
+                        st.session_state[f"home_etf_summary_{ticker}"] = report
+                status.empty()
+            except Exception as exc:  # noqa: BLE001
+                status.empty()
+                st.error(f"Could not build market takeaway: {exc}")
+                return
+
+        takeaway = st.session_state[cache_key]
+        color = _DIRECTION_COLORS.get(str(takeaway.get("color", "yellow")), "#c9a227")
+        st.markdown(
+            f"""
+            <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                        padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
+                <div style="font-size:18px;font-weight:700;color:{color};">{takeaway.get("headline", "")}</div>
+                <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
+                    {takeaway.get("recommendation", "")}
+                </div>
+                <div style="margin-top:10px;font-size:12px;color:#6b7c93;">
+                    Composite {float(takeaway.get("composite", 0)):+.2f}
+                    · ETF avg {float(takeaway.get("etf_avg", 0)):+.2f}
+                    · VIX contrib {float(takeaway.get("vix_score", 0)):+.2f}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        etfs = takeaway.get("etfs") or []
+        if etfs:
+            cols = st.columns(len(etfs) + 1)
+            for i, report in enumerate(etfs):
+                with cols[i]:
+                    tech = report.get("technical") or {}
+                    opts = report.get("options") or {}
+                    st.metric(
+                        str(report.get("ticker", "ETF")),
+                        str(report.get("direction", "—")),
+                        metric_score_delta(float(report.get("score", 0.0))),
+                        delta_color="normal",
+                    )
+                    st.caption(
+                        f"Tech {str(tech.get('label', 'Sideways'))} · "
+                        f"Opt {str(opts.get('label', 'Sideways'))}"
+                    )
+            with cols[-1]:
+                vix = takeaway.get("vix") or {}
+                st.metric("VIX", str(vix.get("regime", "—")))
+                if vix.get("is_spot_vix"):
+                    st.caption(str(takeaway.get("vix_note", "")))
+                else:
+                    pct = vix.get("percentile")
+                    pct_txt = f"{float(pct):.0f}th pct of recent VIXY" if pct is not None else "relative VIXY history"
+                    hint = vix.get("spot_band_hint") or "n/a"
+                    st.caption(
+                        f"{takeaway.get('vix_note', '')} · Rank: {pct_txt}. "
+                        f"Absolute spot-VIX bands do not apply to proxy "
+                        f"(level {vix.get('level', '—')} would be {hint} only if it were spot VIX)."
+                    )
+    else:
+        st.info("Click **Build market takeaway** for the SPY·QQQ·DIA·VIX net read before opening any card.")
 
 
 def _render_index_cards(overview) -> None:
@@ -121,6 +248,7 @@ def _render_index_cards(overview) -> None:
                 delta_value=day_delta_value,
                 secondary_delta=None if ytd_change is None else f"YTD {format_percent(ytd_change)}",
                 secondary_delta_value=ytd_delta_value,
+                clickable=True,
             )
             button_label = "Open VIX" if is_vix else f"Open {symbol}"
             if st.button(
@@ -179,6 +307,11 @@ def _render_vix_detail() -> None:
         )
     with c2:
         st.metric("Regime", str(read["regime"]))
+        if not is_spot and read.get("percentile") is not None:
+            st.caption(
+                f"{float(read['percentile']):.0f}th percentile of recent VIXY — "
+                f"not the absolute spot band (that would be {read.get('spot_band_hint', 'n/a')})."
+            )
     with c3:
         direction = "Rising (more stress)" if change_pct > 0 else "Falling (calming)" if change_pct < 0 else "Flat"
         # inverse: rising VIX → red ↑ (stress), falling → green ↓ (calm)
@@ -421,34 +554,29 @@ def _render_etf_synthesis(symbol: str) -> None:
         unsafe_allow_html=True,
     )
 
-    # Value = label; delta = numeric score so Streamlit arrows/colors follow the sign
-    # (negative → red ↓, positive → green ↑). Zero uses no arrow.
     m1, m2, m3 = st.columns(3)
     with m1:
-        st.metric(
+        render_score_metric(
             "Technical",
-            str(tech.get("label", "Unknown")).title(),
-            delta=metric_score_delta(tech_score),
-            delta_color="normal",
+            str(tech.get("label", "Sideways")),
+            tech_score,
+            tone_label=str(tech.get("label", "Sideways")),
         )
     with m2:
-        st.metric(
+        render_score_metric(
             "Options",
-            str(opts.get("label", "Unknown")).title(),
-            delta=metric_score_delta(opts_score),
-            delta_color="normal",
+            str(opts.get("label", "Sideways")),
+            opts_score,
+            tone_label=str(opts.get("label", "Sideways")),
         )
     with m3:
-        st.metric(
-            "Composite",
-            direction,
-            delta=metric_score_delta(composite),
-            delta_color="normal",
-        )
+        render_score_metric("Composite", direction, composite, tone_label=direction)
     with st.expander("Why this lean?", expanded=False):
-        st.write(f"**Technical:** {tech.get('takeaway', '')}")
-        st.write(f"**Options:** {opts.get('takeaway', '')}")
-        st.caption("Composite = Technical score + Options score. Fundamentals are not used for ETFs.")
+        st.write(f"**Technical ({tech_score:+.1f}):** {tech.get('takeaway', '')}")
+        st.write(f"**Options ({opts_score:+.1f}):** {opts.get('takeaway', '')}")
+        st.caption(
+            f"Composite {composite:+.1f} = Technical + Options. Fundamentals are not used for ETFs."
+        )
 
     if st.button("Refresh synthesis", key=f"home_refresh_etf_summary_{symbol}"):
         st.session_state.pop(cache_key, None)
@@ -456,7 +584,7 @@ def _render_etf_synthesis(symbol: str) -> None:
 
 
 def _render_symbol_panel(ticker: str, quote: dict) -> None:
-    """Symbol detail and price chart."""
+    """Symbol quote, overview, net takeaway, chart, and optional deep analysis."""
     st.write(f"**{quote['name']}** · {quote['sector']}")
     st.caption(
         f"Price source: {quote.get('price_source', 'Unknown')} · "
@@ -473,14 +601,16 @@ def _render_symbol_panel(ticker: str, quote: dict) -> None:
         st.metric("Mkt Cap (B)", f"${quote['market_cap']:.2f}B")
 
     _render_company_overview(quote)
-    _render_recent_news(ticker)
+    _render_symbol_net_takeaway(ticker)
 
     prices = get_price_history(ticker)
     st.plotly_chart(price_line_chart(prices, ticker), use_container_width=True)
 
+    _render_symbol_deep_analysis(ticker)
+
 
 def _render_company_overview(quote: dict) -> None:
-    """Render company profile details above the chart."""
+    """Render company profile details above the takeaway and chart."""
     st.markdown("**Company Overview**")
     overview_cols = st.columns(4)
     with overview_cols[0]:
@@ -513,42 +643,150 @@ def _render_company_overview(quote: dict) -> None:
     st.write(quote.get("description", "No company description available."))
 
 
-def _render_recent_news(ticker: str) -> None:
-    """Render recent news with color-coded sentiment badges."""
-    if not st.toggle("Show recent news", value=False, key=f"home_recent_news_{ticker}"):
+def _render_symbol_net_takeaway(ticker: str) -> None:
+    """Four-pillar net takeaway before the price chart."""
+    cache_key = f"symbol_net_takeaway_{ticker}"
+    st.markdown("##### Net symbol takeaway")
+    st.caption(
+        "Synthesizes technical, fundamental, near-term options, and news sentiment for this ticker "
+        "before you open the deep-dive tabs."
+    )
+
+    col_load, col_refresh = st.columns([2, 1])
+    with col_load:
+        load_clicked = st.button(
+            "Build symbol takeaway",
+            key=f"symbol_build_takeaway_{ticker}",
+            type="primary",
+            use_container_width=True,
+        )
+    with col_refresh:
+        refresh_clicked = st.button(
+            "Refresh",
+            key=f"symbol_refresh_takeaway_{ticker}",
+            use_container_width=True,
+            disabled=cache_key not in st.session_state,
+        )
+
+    if refresh_clicked:
+        st.session_state.pop(cache_key, None)
+        st.rerun()
+
+    if not (load_clicked or cache_key in st.session_state):
+        st.info(
+            "Click **Build symbol takeaway** for the Technical · Fundamental · Options · Sentiment net read."
+        )
         return
 
-    news = get_news_items(ticker, limit=6)
-    st.caption(f"News source: {news.attrs.get('source', 'Unknown')}")
-    for _, row in news.iterrows():
-        sentiment = row.get("Sentiment", "Neutral")
-        badge_color = _sentiment_color(sentiment)
-        headline = row.get("Headline", "Untitled")
-        url = row.get("URL", "")
-        headline_html = f'<a href="{url}" target="_blank">{headline}</a>' if url else headline
-        st.markdown(
-            f"""
-            <div style="border:1px solid #d8dee6;border-radius:8px;padding:8px 10px;margin-bottom:8px;background:#ffffff;">
-                <span style="display:inline-block;background:{badge_color};color:white;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;">
-                    {sentiment}
-                </span>
-                <span style="font-size:12px;color:#6b7c93;margin-left:8px;">
-                    {row.get('Published', row.get('Date', 'Unknown'))} · {row.get('Source', 'Unknown')}
-                </span>
-                <div style="margin-top:6px;font-weight:600;">{headline_html}</div>
+    if cache_key not in st.session_state:
+        with st.spinner(f"Building full symbol takeaway for {ticker}..."):
+            try:
+                st.session_state[cache_key] = build_symbol_net_takeaway(ticker)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not build symbol takeaway: {exc}")
+                return
+
+    takeaway = st.session_state[cache_key]
+    color = _DIRECTION_COLORS.get(str(takeaway.get("color", "yellow")), "#c9a227")
+    st.markdown(
+        f"""
+        <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                    padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
+            <div style="font-size:18px;font-weight:700;color:{color};">{takeaway.get("headline", "")}</div>
+            <div style="margin-top:4px;font-weight:600;">{takeaway.get("stance", "")}</div>
+            <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
+                {takeaway.get("recommendation", takeaway.get("opinion", ""))}
             </div>
-            """,
-            unsafe_allow_html=True,
+            <div style="margin-top:10px;font-size:12px;color:#6b7c93;">
+                Composite {float(takeaway.get("score", 0)):+.2f}
+                · Tech {float((takeaway.get("technical") or {}).get("score", 0)):+.1f}
+                · Fund {float((takeaway.get("fundamental") or {}).get("score", 0)):+.1f}
+                · Opt {float((takeaway.get("options") or {}).get("score", 0)):+.1f}
+                · Sent {float((takeaway.get("sentiment") or {}).get("score", 0)):+.1f}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    tech = takeaway.get("technical") or {}
+    fund = takeaway.get("fundamental") or {}
+    opts = takeaway.get("options") or {}
+    sent = takeaway.get("sentiment") or {}
+    composite = float(takeaway.get("score", 0.0))
+    direction = str(takeaway.get("direction", "—"))
+    m0, m1, m2, m3, m4 = st.columns(5)
+    with m0:
+        render_score_metric("Composite", direction, composite, tone_label=direction)
+    with m1:
+        render_score_metric(
+            "Technical",
+            str(tech.get("label", "Sideways")),
+            float(tech.get("score", 0.0)),
+            tone_label=str(tech.get("label", "Sideways")),
+        )
+    with m2:
+        render_score_metric(
+            "Fundamental",
+            str(fund.get("label", "Sideways")),
+            float(fund.get("score", 0.0)),
+            tone_label=str(fund.get("label", "Sideways")),
+        )
+    with m3:
+        render_score_metric(
+            "Options",
+            str(opts.get("label", "Sideways")),
+            float(opts.get("score", 0.0)),
+            tone_label=str(opts.get("label", "Sideways")),
+        )
+    with m4:
+        render_score_metric(
+            "Sentiment",
+            str(sent.get("label", "Sideways")),
+            float(sent.get("score", 0.0)),
+            tone_label=str(sent.get("label", "Sideways")),
+        )
+
+    with st.expander("Why this lean?", expanded=False):
+        st.write(f"**Technical ({float(tech.get('score', 0.0)):+.1f}):** {tech.get('takeaway', '')}")
+        st.write(f"**Fundamental ({float(fund.get('score', 0.0)):+.1f}):** {fund.get('takeaway', '')}")
+        st.write(f"**Options ({float(opts.get('score', 0.0)):+.1f}):** {opts.get('takeaway', '')}")
+        st.write(f"**News & sentiment ({float(sent.get('score', 0.0)):+.1f}):** {sent.get('takeaway', '')}")
+        st.caption(
+            f"Composite {composite:+.1f} = Technical + Fundamental + Options + Sentiment. Analytical commentary only."
         )
 
 
-def _sentiment_color(sentiment: str) -> str:
-    """Return badge color for normalized sentiment."""
-    if sentiment == "Positive":
-        return "#1a7f4e"
-    if sentiment == "Negative":
-        return "#c0392b"
-    return "#c9a227"
+def _render_symbol_deep_analysis(ticker: str) -> None:
+    """Optional full technical / fundamental / options / news deep dive."""
+    analysis_key = f"symbol_dashboard_analysis_{ticker}"
+    if st.button(
+        "Open full Technical, Fundamental, Options & Sentiment analysis",
+        key=f"symbol_analyze_{ticker}",
+        type="primary",
+    ):
+        st.session_state[analysis_key] = True
+
+    if not st.session_state.get(analysis_key):
+        st.caption(
+            "Need more detail? Open Technical Analysis, Fundamental Analysis, Options Intelligence, "
+            "and News & Sentiment for this symbol."
+        )
+        return
+
+    technical_tab, fundamental_tab, options_tab, sentiment_tab = st.tabs(
+        ["Technical Analysis", "Fundamental Analysis", "Options Intelligence", "News & Sentiment"]
+    )
+    with technical_tab:
+        render_full_technical_price_analysis(ticker, key_suffix=f"symbol_dash_{ticker}")
+    with fundamental_tab:
+        render_full_fundamental_analysis(ticker, key_suffix=f"symbol_dash_{ticker}")
+    with options_tab:
+        render_full_options_analysis(ticker)
+    with sentiment_tab:
+        render_full_news_sentiment_analysis(ticker, key_suffix=f"symbol_dash_{ticker}")
+
+    st.caption("This is analytical commentary only, not financial advice.")
 
 
 def _format_optional_number(value: object) -> str:

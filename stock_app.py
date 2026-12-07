@@ -38,7 +38,7 @@ from services.settings_service import load_user_settings
 from utils.app_auth import require_app_login
 from utils.branding import LOGO_SIDEBAR
 from utils.config import load_runtime_secrets
-from utils.constants import APP_NAME
+from utils.constants import APP_NAME, DETAIL_SUBMENUS, SYMBOL_OVERVIEW
 
 # Browser tab icon: use logo when available
 _page_icon = str(LOGO_SIDEBAR) if LOGO_SIDEBAR.exists() else "📈"
@@ -63,16 +63,12 @@ if not require_app_login():
     st.stop()
 
 # ── Sidebar navigation ────────────────────────────────────────────────────────
-main_section, submenu = render_sidebar()
+main_section, submenu, detail_submenu = render_sidebar()
 
 # ── Main content router ─────────────────────────────────────────────────────────
 PAGE_REGISTRY = {
-    "Home Dashboard": (home.render, True),
-    "Market & Sector Analysis": (market_sector.render, True),
-    "Technical Analysis": (technical.render, True),
-    "Fundamental Analysis": (fundamental.render, True),
-    "News & Sentiment": (news.render, True),
-    "Options Intelligence": (options_intelligence.render, True),
+    "Market Snapshot": (home.render_market_snapshot, False),
+    "Sector Analysis": (market_sector.render, True),
     "Portfolio Watchlist": (portfolio.render, True),
     "Scan Trades": (scan_trades.render, True),
     "Reports": (reports.render, True),
@@ -80,23 +76,53 @@ PAGE_REGISTRY = {
     "Education": (education.render, True),
 }
 
-render_app_header(main_section)
+SYMBOL_HUB_RENDERERS = {
+    "Technical Analysis": technical.render,
+    "Fundamental Analysis": fundamental.render,
+    "News & Sentiment": news.render,
+    "Options Intelligence": options_intelligence.render,
+}
+
+header_bits = [main_section]
+if submenu and submenu != SYMBOL_OVERVIEW:
+    header_bits.append(submenu)
+if detail_submenu:
+    header_bits.append(detail_submenu)
+render_app_header(" · ".join(header_bits))
 
 # Route to the appropriate page module based on sidebar selection
-page_entry = PAGE_REGISTRY.get(main_section)
-if page_entry:
-    page_renderer, uses_submenu = page_entry
-    loading_label = f"Loading {main_section}" + (f" → {submenu}" if submenu else "")
-    with st.spinner(f"{loading_label}..."):
-        page_renderer(submenu) if uses_submenu else page_renderer()
+if main_section == "Symbol Dashboard":
+    if not submenu or submenu == SYMBOL_OVERVIEW:
+        loading_label = "Loading Symbol Dashboard → Symbol overview"
+        with st.spinner(f"{loading_label}..."):
+            home.render_symbol_dashboard()
+    elif submenu in SYMBOL_HUB_RENDERERS:
+        detail = detail_submenu or DETAIL_SUBMENUS[submenu][0]
+        loading_label = f"Loading Symbol Dashboard → {submenu} → {detail}"
+        with st.spinner(f"{loading_label}..."):
+            SYMBOL_HUB_RENDERERS[submenu](detail)
+    else:
+        st.error("Unknown Symbol Dashboard submenu.")
 else:
-    st.error("Unknown section. Please select a menu item from the sidebar.")
+    page_entry = PAGE_REGISTRY.get(main_section)
+    if page_entry:
+        page_renderer, uses_submenu = page_entry
+        loading_label = f"Loading {main_section}" + (f" → {submenu}" if submenu else "")
+        with st.spinner(f"{loading_label}..."):
+            page_renderer(submenu) if uses_submenu else page_renderer()
+    else:
+        st.error("Unknown section. Please select a menu item from the sidebar.")
 
 # ── Footer ──────────────────────────────────────────────────────────────────────
+active_path = main_section
+if submenu:
+    active_path += f" → {submenu}"
+if detail_submenu:
+    active_path += f" → {detail_submenu}"
 st.divider()
 st.caption(
     f"{APP_NAME} v0.1 · Market data: {get_market_data_status()} · "
-    f"Active: {main_section}" + (f" → {submenu}" if submenu else "")
+    f"Active: {active_path}"
 )
 st.caption(
     "Disclosure: This platform is provided for informational and educational purposes only and does not constitute "

@@ -145,7 +145,7 @@ def _format_request_error(exc: Exception) -> str:
     return f"Alpha Vantage request failed: {message}"
 
 
-def _request(params: dict[str, str]) -> dict[str, Any]:
+def _request(params: dict[str, str], timeout: int = 20) -> dict[str, Any]:
     """Call Alpha Vantage with in-memory and optional disk TTL cache."""
     global _LAST_REQUEST_AT
 
@@ -172,7 +172,7 @@ def _request(params: dict[str, str]) -> dict[str, Any]:
 
     url = f"{BASE_URL}?{urllib.parse.urlencode(request_params)}"
     try:
-        payload = _read_url_payload(url, timeout=20)
+        payload = _read_url_payload(url, timeout=timeout)
         _LAST_REQUEST_AT = time.time()
     except AlphaVantageError as exc:
         if _disk_cache_enabled():
@@ -736,12 +736,12 @@ def _monthly_period_return(prices: pd.DataFrame, months_back: int) -> float:
 
 
 def _sector_momentum_label(one_month_return: float) -> str:
-    """Return simple sector momentum label from one-month performance."""
+    """Return sector momentum label from one-month performance (shared vocabulary)."""
     if one_month_return > 1:
-        return "Bullish"
+        return "Going up"
     if one_month_return < -1:
-        return "Bearish"
-    return "Neutral"
+        return "Going down"
+    return "Sideways"
 
 
 def _fetch_top_gainers_losers() -> dict[str, Any]:
@@ -881,13 +881,17 @@ def get_news_sentiment(ticker: str, limit: int = 8) -> pd.DataFrame:
     rows = []
     for item in feed[:limit]:
         label, score = _ticker_news_sentiment(item, ticker)
+        relevance = _ticker_news_relevance(item, ticker)
         rows.append(
             {
                 "Published": _format_news_timestamp(item.get("time_published")),
                 "Headline": item.get("title", "Untitled"),
+                "Summary": (item.get("summary") or "").strip(),
+                "Topics": _format_news_topics(item.get("topics")),
                 "Source": item.get("source", "Unknown"),
                 "Sentiment": label,
                 "Score": round(score, 3) if score is not None else None,
+                "Relevance": round(relevance, 3) if relevance is not None else None,
                 "URL": item.get("url", ""),
             }
         )
@@ -933,7 +937,7 @@ def get_historical_options(ticker: str, date: str | None = None) -> pd.DataFrame
     if date:
         params["date"] = date
 
-    data = _request(params)
+    data = _request(params, timeout=60)
     contracts = data.get("data", [])
     if not contracts:
         raise AlphaVantageError(f"No historical options returned for {ticker}.")
@@ -976,10 +980,11 @@ def get_historical_options(ticker: str, date: str | None = None) -> pd.DataFrame
 
 def _normalize_insider_transaction_type(value: str | None) -> str:
     """Map Alpha Vantage acquisition/disposal code to a display label."""
-    normalized = (value or "").upper()
-    if normalized == "A":
+    normalized = (value or "").upper().strip()
+    # AV usually returns A/D; some payloads reuse Form-4 style P/S codes.
+    if normalized in {"A", "P"}:
         return "Acquisition"
-    if normalized == "D":
+    if normalized in {"D", "S"}:
         return "Disposal"
     return value or "Unknown"
 
@@ -994,6 +999,29 @@ def _ticker_news_sentiment(item: dict[str, Any], ticker: str) -> tuple[str, floa
 
     score = _parse_optional_float(item.get("overall_sentiment_score"))
     return _normalize_sentiment_label(item.get("overall_sentiment_label")), score
+
+
+def _ticker_news_relevance(item: dict[str, Any], ticker: str) -> float | None:
+    """Return ticker-specific relevance score when present."""
+    ticker = ticker.upper()
+    for sentiment in item.get("ticker_sentiment", []):
+        if sentiment.get("ticker", "").upper() == ticker:
+            return _parse_optional_float(sentiment.get("relevance_score"))
+    return None
+
+
+def _format_news_topics(topics: Any) -> str:
+    """Join Alpha Vantage topic labels into a single display string."""
+    if not isinstance(topics, list):
+        return ""
+    labels: list[str] = []
+    for topic in topics:
+        if not isinstance(topic, dict):
+            continue
+        label = str(topic.get("topic") or "").strip()
+        if label:
+            labels.append(label)
+    return ", ".join(labels)
 
 
 def _normalize_sentiment_label(label: str | None) -> str:

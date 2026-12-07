@@ -1,5 +1,6 @@
 # Virtual environment
 .venv/
+.venv_local/
 venv/
 env/
 
@@ -24,6 +25,9 @@ data/user_settings.json
 .DS_Store
 .idea/
 .vscode/
+
+# Generated report PDFs
+exports/
 
 # Logs
 *.log

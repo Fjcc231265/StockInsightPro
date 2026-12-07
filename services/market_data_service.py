@@ -433,11 +433,13 @@ def get_vix_market_read(periods: int = 90) -> dict:
     level = float(closes.iloc[-1])
     previous = float(closes.iloc[-2]) if len(closes) > 1 else level
     change_pct = ((level - previous) / previous * 100) if previous else 0.0
-    regime = _classify_vix_regime(level, closes, is_spot=is_spot)
+    percentile = float((closes <= level).mean() * 100) if not closes.empty else None
+    regime = _classify_vix_regime(level, closes, is_spot=is_spot, percentile=percentile)
 
     return {
         "level": round(level, 2),
         "change_pct": round(change_pct, 2),
+        "percentile": None if percentile is None else round(percentile, 1),
         "source": source,
         "is_spot_vix": is_spot,
         "label": label,
@@ -445,11 +447,18 @@ def get_vix_market_read(periods: int = 90) -> dict:
         "regime_color": regime["color"],
         "market_lean": regime["lean"],
         "interpretation": regime["interpretation"],
+        "spot_band_hint": regime.get("spot_band_hint"),
         "history": history,
     }
 
 
-def _classify_vix_regime(level: float, closes: pd.Series, *, is_spot: bool) -> dict:
+def _classify_vix_regime(
+    level: float,
+    closes: pd.Series,
+    *,
+    is_spot: bool,
+    percentile: float | None = None,
+) -> dict:
     """Map VIX (or proxy) level into calm→fear regimes for the Market Snapshot."""
     if is_spot:
         if level < 15:
@@ -502,50 +511,44 @@ def _classify_vix_regime(level: float, closes: pd.Series, *, is_spot: bool) -> d
             ),
         }
 
-    # Proxy path (VIXY): use recent percentile so ETF price levels are not misread as spot VIX.
-    percentile = float((closes <= level).mean() * 100) if not closes.empty else 50.0
+    # Proxy path (VIXY): percentile vs recent history — NOT the absolute spot-VIX bands (<15, <20, …).
+    if percentile is None:
+        percentile = float((closes <= level).mean() * 100) if not closes.empty else 50.0
+    spot_band_hint = _spot_vix_band_label(level)
+
     if percentile < 25:
-        return {
-            "name": "Calm (proxy)",
-            "color": "#1a7f4e",
-            "lean": "Relative calm vs recent VIXY history",
-            "interpretation": (
-                f"VIXY proxy at {level:.2f} is low vs its recent range ({percentile:.0f}th percentile). "
-                "This is not spot VIX, but relatively quiet futures-vol pricing."
-            ),
-        }
-    if percentile < 55:
-        return {
-            "name": "Normal (proxy)",
-            "color": "#5a9e6f",
-            "lean": "Typical volatility proxy reading",
-            "interpretation": (
-                f"VIXY proxy at {level:.2f} sits mid-range historically ({percentile:.0f}th percentile)."
-            ),
-        }
-    if percentile < 75:
-        return {
-            "name": "Elevated (proxy)",
-            "color": "#c9a227",
-            "lean": "Vol proxy warming — caution rising",
-            "interpretation": (
-                f"VIXY proxy at {level:.2f} is elevated vs recent history ({percentile:.0f}th percentile)."
-            ),
-        }
-    if percentile < 90:
-        return {
-            "name": "High fear (proxy)",
-            "color": "#d35400",
-            "lean": "Stress building in the vol proxy",
-            "interpretation": (
-                f"VIXY proxy at {level:.2f} is high vs recent history ({percentile:.0f}th percentile)."
-            ),
-        }
+        name, color, lean = "Calm (proxy)", "#1a7f4e", "Relative calm vs recent VIXY history"
+    elif percentile < 55:
+        name, color, lean = "Normal (proxy)", "#5a9e6f", "Typical volatility proxy reading"
+    elif percentile < 75:
+        name, color, lean = "Elevated (proxy)", "#c9a227", "Vol proxy warming — caution rising"
+    elif percentile < 90:
+        name, color, lean = "High fear (proxy)", "#d35400", "Stress building in the vol proxy"
+    else:
+        name, color, lean = "Extreme (proxy)", "#c0392b", "Severe stress in the vol proxy"
+
     return {
-        "name": "Extreme (proxy)",
-        "color": "#c0392b",
-        "lean": "Severe stress in the vol proxy",
+        "name": name,
+        "color": color,
+        "lean": lean,
+        "spot_band_hint": spot_band_hint,
         "interpretation": (
-            f"VIXY proxy at {level:.2f} is near the top of its recent range ({percentile:.0f}th percentile)."
+            f"VIXY proxy price {level:.2f} is at the **{percentile:.0f}th percentile** of its recent history — "
+            f"that relative reading is **{name}**. "
+            f"This is **not** scored with spot-VIX absolute bands. "
+            f"If {level:.2f} were spot VIX, the absolute band would be **{spot_band_hint}**."
         ),
     }
+
+
+def _spot_vix_band_label(level: float) -> str:
+    """Absolute spot-VIX band label (for education when showing a proxy price)."""
+    if level < 15:
+        return "Calm (<15)"
+    if level < 20:
+        return "Normal (15–20)"
+    if level < 25:
+        return "Elevated (20–25)"
+    if level < 30:
+        return "High fear (25–30)"
+    return "Extreme (≥30)"

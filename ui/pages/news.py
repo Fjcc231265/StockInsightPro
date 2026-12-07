@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import streamlit as st
 
+from ui.components.cards import render_score_metric
 from ui.components.charts import sentiment_gauge
 from ui.components.page_router import render_ticker_submenu_page
 from ai.market_interpreter import summarize_news_and_sentiment
+from services.direction_criteria import DIRECTION_CAPTION, SIDEWAYS
 from services.news_data_service import (
     get_insider_transactions,
     get_key_risks,
@@ -23,8 +25,10 @@ def render(submenu: str) -> None:
         "Latest news": lambda: _latest_news(ticker),
         "Sentiment score": lambda: _sentiment_score(ticker),
         "Insider transactions": lambda: _insider_transactions(ticker),
-        "Key risks": _key_risks,
-        "Market catalysts": _catalysts,
+        "Key risks": lambda: _key_risks(ticker),
+        "Market catalysts": lambda: _catalysts(ticker),
+        "AI summary": lambda: _ai_summary(ticker),
+        # Legacy submenu label after rename.
         "AI summary placeholder": lambda: _ai_summary(ticker),
     }
     render_ticker_submenu_page(
@@ -32,6 +36,7 @@ def render(submenu: str) -> None:
         submenu,
         handlers,
         default_handler=lambda: _latest_news(ticker),
+        show_quote_cards=True,
     )
 
 
@@ -87,9 +92,12 @@ def render_full_news_sentiment_analysis(ticker: str, *, key_suffix: str = "") ->
 
 
 def _insider_transactions(ticker: str) -> None:
-    """Recent insider transactions from Alpha Vantage."""
+    """Recent insider transactions from live filings only."""
     st.markdown("**Insider Transactions**")
-    st.caption("Uses Alpha Vantage INSIDER_TRANSACTIONS when configured, with mock fallback if live data is unavailable.")
+    st.caption(
+        "Uses Alpha Vantage when available, then SEC EDGAR Form 4. "
+        "Never shows synthetic/mock insider prices."
+    )
 
     limit = st.slider("Number of insider transactions", min_value=10, max_value=100, value=50, step=10)
     transactions_key = f"show_insider_transactions_{ticker}_{limit}"
@@ -105,11 +113,14 @@ def _insider_transactions(ticker: str) -> None:
 
     source = transactions.attrs.get("source", "Unknown")
     st.caption(f"Source: {source}")
-    if source.startswith("Mock"):
-        st.warning("Live Alpha Vantage insider transactions unavailable right now. Showing mock fallback values.")
 
     if transactions.empty:
-        st.info(f"No insider transactions returned for {ticker}.")
+        message = transactions.attrs.get("message") or f"No insider transactions returned for {ticker}."
+        st.warning(message)
+        st.info(
+            "Foreign issuers and ADRs (for example many China-listed names) often do not file U.S. Form 4, "
+            "so no reliable insider tape may exist."
+        )
         return
 
     _render_insider_summary(transactions)
@@ -128,23 +139,64 @@ def _render_insider_summary(transactions) -> None:
         st.metric("Disposals", int(type_counts.get("Disposal", 0)))
 
 
-def _key_risks() -> None:
-    """Key risks bullet list."""
-    st.markdown("**Identified Risks (Mock)**")
-    for risk in get_key_risks():
+def _key_risks(ticker: str) -> None:
+    """Key risks derived from live news only."""
+    st.markdown("**Identified Risks**")
+    st.caption(
+        "Conclusions drawn from live Alpha Vantage news headlines, summaries, and topics. "
+        "Mock risks are disabled."
+    )
+    with st.spinner("Analyzing live news for risk signals..."):
+        result = get_key_risks(ticker)
+    st.caption(f"Source: {result.get('source', 'Unknown')}")
+    items = result.get("items") or []
+    if not items:
+        st.warning(result.get("message") or f"No live key risks available for {ticker}.")
+        return
+    for risk in items:
         st.markdown(f"- {risk}")
 
 
-def _catalysts() -> None:
-    """Market catalysts list."""
-    st.markdown("**Upcoming Catalysts (Mock)**")
-    for cat in get_market_catalysts():
+def _catalysts(ticker: str) -> None:
+    """Market catalysts derived from live news and earnings calendar."""
+    st.markdown("**Upcoming Catalysts**")
+    st.caption(
+        "Conclusions drawn from live Alpha Vantage news and the earnings calendar. "
+        "Mock catalysts are disabled."
+    )
+    with st.spinner("Analyzing live news and earnings for catalysts..."):
+        result = get_market_catalysts(ticker)
+    st.caption(f"Source: {result.get('source', 'Unknown')}")
+    items = result.get("items") or []
+    if not items:
+        st.warning(result.get("message") or f"No live market catalysts available for {ticker}.")
+        return
+    for cat in items:
         st.markdown(f"- {cat}")
 
 
 def _ai_summary(ticker: str) -> None:
-    """AI summary placeholder panel."""
-    st.markdown(summarize_news_and_sentiment(ticker))
+    """Live news & sentiment wrap-up built from the same inputs as the panels above."""
+    st.markdown("**AI Summary**")
+    st.caption(
+        "Built from live Alpha Vantage news, sentiment, key risks, and market catalysts. "
+        f"Mock summaries are disabled. {DIRECTION_CAPTION}"
+    )
+    with st.spinner("Building live news & sentiment summary..."):
+        summary = summarize_news_and_sentiment(ticker)
+
+    if not summary.get("available"):
+        st.warning(summary.get("message") or f"No live AI summary available for {ticker}.")
+        return
+
+    recommendation = summary.get("recommendation") or SIDEWAYS
+    render_score_metric(
+        "Recommendation",
+        recommendation,
+        float(summary.get("score") or 0.0),
+        tone_label=recommendation,
+    )
+    st.markdown(summary.get("markdown") or "")
 
 
 def _render_news_card(row) -> None:

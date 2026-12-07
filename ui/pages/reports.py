@@ -1,75 +1,263 @@
-"""Reports generation page."""
+"""Reports generation page — Market/Sector and Current Symbol PDF reports."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 
-from services.report_summary_service import build_summary_report
+from services.pdf_report_service import (
+    DEPTH_COMPLETE,
+    DEPTH_LIGHT,
+    DEPTH_MEDIUM,
+    DEPTH_OPTIONS,
+    build_market_sector_pdf_report,
+    build_symbol_pdf_report,
+    default_exports_dir,
+    save_pdf_to_directory,
+)
+from ui.components.cards import render_score_metric
 from ui.components.page_router import render_submenu_page
 from utils.constants import COLORS
-from utils.helpers import metric_score_delta
+
+_MARKET_CACHE_KEY = "reports_market_pdf"
+_SYMBOL_CACHE_KEY = "reports_symbol_pdf"
 
 
 def render(submenu: str) -> None:
     """Route reports submenu."""
     ticker = st.session_state.selected_ticker
     handlers = {
-        "AI summary report": lambda: _ai_summary_report(ticker),
-        "Export placeholder": lambda: _export_placeholder(ticker),
+        "Market & Sector Analysis": _market_sector_report,
+        "Current Symbol": lambda: _current_symbol_report(ticker),
+        # Legacy labels after menu rename.
+        "AI summary report": lambda: _current_symbol_report(ticker),
+        "Export placeholder": lambda: _current_symbol_report(ticker),
     }
     render_submenu_page(
         "Reports",
         submenu,
         handlers,
-        default_handler=lambda: _ai_summary_report(ticker),
+        default_handler=_market_sector_report,
     )
 
 
-def _ai_summary_report(ticker: str) -> None:
-    """Render a combined AI-style directional report."""
-    st.markdown(f"### AI Summary Report — {ticker}")
-    st.caption("Wrap-up of technical analysis, fundamental health, and options intelligence.")
+def _market_sector_report() -> None:
+    """Generate Market & Sector Analysis PDF report."""
+    st.markdown("### Market & Sector Analysis Report")
+    st.caption(
+        "Executive summary plus chapter-by-chapter market/sector analysis using "
+        "Technical, Options, and News & Sentiment (no fundamentals for index/sector ETFs)."
+    )
 
-    with st.spinner("Building combined analysis..."):
-        report = build_summary_report(ticker)
+    depth_key = "reports_depth_market_sector"
+    if depth_key not in st.session_state or st.session_state[depth_key] not in DEPTH_OPTIONS:
+        st.session_state[depth_key] = DEPTH_MEDIUM
 
-    _render_direction_badge(report["direction"], report["color"], report["score"])
-
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric(
-            "Technical takeaway",
-            report["technical"]["label"].title(),
-            metric_score_delta(report["technical"]["score"]),
-            delta_color="normal",
+    with st.form("market_sector_report_form", clear_on_submit=False):
+        depth = st.radio(
+            "Report depth",
+            options=list(DEPTH_OPTIONS),
+            horizontal=True,
+            key=depth_key,
+            help=_depth_help(),
         )
-    with col2:
-        st.metric(
-            "Fundamental takeaway",
-            report["fundamental"]["label"],
-            metric_score_delta(report["fundamental"]["score"]),
-            delta_color="normal",
-        )
-    with col3:
-        st.metric(
-            "Options takeaway",
-            report["options"]["label"],
-            metric_score_delta(report["options"]["score"]),
-            delta_color="normal",
+        generate = st.form_submit_button(
+            "Generate market & sector PDF",
+            type="primary",
         )
 
-    st.markdown("#### Rationale")
-    for rationale in report["rationales"]:
-        st.markdown(f"- {rationale}")
+    if generate:
+        # Always replace cache with the depth chosen in this submit.
+        st.session_state.pop(_MARKET_CACHE_KEY, None)
+        st.session_state.pop(f"{_MARKET_CACHE_KEY}_stale", None)
+        status = st.empty()
+        progress = st.progress(0.0)
 
-    st.text_area("Report narrative", value=report["narrative"], height=360)
+        def _progress(message: str, **kwargs) -> None:
+            status.caption(message)
+            step = kwargs.get("step")
+            total = kwargs.get("total")
+            if step is not None and total:
+                progress.progress(min(1.0, float(step) / float(total)))
 
-    with st.expander("Technical analysis used"):
-        st.markdown(report["technical"]["analysis"])
-    with st.expander("Fundamental analysis used"):
-        st.markdown(report["fundamental"]["analysis"])
+        try:
+            report = build_market_sector_pdf_report(
+                depth,
+                progress_callback=_progress,
+            )
+            st.session_state[_MARKET_CACHE_KEY] = report
+            progress.progress(1.0)
+            status.caption(f"{report.get('depth')} report ready.")
+            st.success(
+                f"Built **{report.get('depth')}** market & sector PDF "
+                f"({len(report.get('chapter_titles') or [])} chapters)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Could not build market & sector report: {exc}")
+            return
 
-    st.caption("This report is analytical commentary only, not financial advice.")
+    report = st.session_state.get(_MARKET_CACHE_KEY)
+    selected_depth = st.session_state.get("reports_depth_market_sector", DEPTH_MEDIUM)
+    if not report:
+        st.info("Choose a depth and click Generate to build the PDF.")
+        return
+    if str(report.get("depth")) != str(selected_depth):
+        st.warning(
+            f"Cached PDF is **{report.get('depth')}**, but the last selected depth is "
+            f"**{selected_depth}**. Submit Generate again to rebuild."
+        )
+        return
+    _render_report_preview(report)
+    _render_pdf_actions(report, key_prefix="market_sector")
+
+
+def _current_symbol_report(ticker: str) -> None:
+    """Generate Current Symbol PDF report."""
+    st.markdown(f"### Current Symbol Report — {ticker}")
+    st.caption(
+        "Executive summary plus Technical, Fundamental, Options Intelligence, and News & Sentiment chapters "
+        "for the selected ticker. Complete also adds Earnings Calendar and Insider Transactions chapters."
+    )
+
+    depth_key = "reports_depth_current_symbol"
+    if depth_key not in st.session_state or st.session_state[depth_key] not in DEPTH_OPTIONS:
+        st.session_state[depth_key] = DEPTH_MEDIUM
+
+    with st.form("current_symbol_report_form", clear_on_submit=False):
+        depth = st.radio(
+            "Report depth",
+            options=list(DEPTH_OPTIONS),
+            horizontal=True,
+            key=depth_key,
+            help=_depth_help(),
+        )
+        generate = st.form_submit_button(
+            "Generate symbol PDF",
+            type="primary",
+        )
+
+    if generate:
+        st.session_state.pop(_SYMBOL_CACHE_KEY, None)
+        st.session_state.pop(f"{_SYMBOL_CACHE_KEY}_stale", None)
+        status = st.empty()
+
+        def _progress(message: str, **_kwargs) -> None:
+            status.caption(message)
+
+        try:
+            with st.spinner(f"Building {depth} report for {ticker}..."):
+                report = build_symbol_pdf_report(
+                    ticker,
+                    depth,
+                    progress_callback=_progress,
+                )
+            st.session_state[_SYMBOL_CACHE_KEY] = report
+            status.caption(f"{report.get('depth')} report ready.")
+            st.success(
+                f"Built **{report.get('depth')}** PDF for {ticker} "
+                f"({len(report.get('chapter_titles') or [])} chapters)."
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Could not build symbol report: {exc}")
+            return
+
+    report = st.session_state.get(_SYMBOL_CACHE_KEY)
+    selected_depth = st.session_state.get("reports_depth_current_symbol", DEPTH_MEDIUM)
+    if not report:
+        st.info("Choose a depth and click Generate to build the PDF.")
+        return
+
+    cached_ticker = str(report.get("ticker", "")).upper()
+    cached_depth = str(report.get("depth") or "")
+    if cached_ticker != str(ticker).upper() or cached_depth != str(selected_depth):
+        st.warning(
+            f"Cached PDF is **{cached_depth}** for **{cached_ticker or '—'}**, "
+            f"but you selected **{selected_depth}** for **{ticker}**. "
+            f"Submit Generate again to rebuild."
+        )
+        return
+    _render_report_preview(report)
+    _render_pdf_actions(report, key_prefix=f"symbol_{ticker}")
+
+
+def _depth_help() -> str:
+    return (
+        f"{DEPTH_LIGHT}: executive summary + scorecards. "
+        f"{DEPTH_MEDIUM}: adds core chapters and charts. "
+        f"{DEPTH_COMPLETE}: fullest chapter set (symbol: + earnings & insider; market: + sector ETFs)."
+    )
+
+
+def _render_report_preview(report: dict) -> None:
+    st.markdown("#### Preview")
+    direction = str(report.get("direction") or "Sideways")
+    color = str(report.get("color") or "yellow")
+    score = float(report.get("score") or 0.0)
+    _render_direction_badge(direction, color, score)
+
+    scorecards = report.get("scorecards") or []
+    if scorecards:
+        cols = st.columns(min(5, len(scorecards)))
+        for index, card in enumerate(scorecards[:5]):
+            with cols[index % len(cols)]:
+                render_score_metric(
+                    str(card.get("pillar") or "Pillar"),
+                    str(card.get("label") or "Sideways"),
+                    float(card.get("score") or 0.0),
+                    tone_label=str(card.get("label") or "Sideways"),
+                )
+
+    st.markdown("#### Executive summary")
+    for paragraph in report.get("executive_summary") or []:
+        st.write(paragraph)
+
+    st.markdown("#### Chapters")
+    for title in report.get("chapter_titles") or []:
+        st.markdown(f"- {title}")
+    st.caption(
+        f"Depth: **{report.get('depth')}** · Generated: {report.get('generated_at')} · "
+        f"Chapters: {len(report.get('chapter_titles') or [])}"
+    )
+
+
+def _render_pdf_actions(report: dict, *, key_prefix: str) -> None:
+    pdf_bytes = report.get("pdf_bytes")
+    if not pdf_bytes:
+        st.error("PDF bytes missing from report payload.")
+        return
+
+    filename = str(report.get("suggested_filename") or "stockinsightpro_report.pdf")
+    st.markdown("#### Save / download PDF")
+    st.caption(f"This file is the **{report.get('depth')}** report generated at {report.get('generated_at')}.")
+    st.download_button(
+        f"Download {report.get('depth')} PDF",
+        data=pdf_bytes,
+        file_name=filename,
+        mime="application/pdf",
+        key=f"download_{key_prefix}_{report.get('depth')}_{report.get('generated_at')}",
+        type="primary",
+    )
+
+    default_dir = str(default_exports_dir())
+    folder = st.text_input(
+        "Save folder on disk (absolute path or project-relative)",
+        value=st.session_state.get(f"reports_save_dir_{key_prefix}", default_dir),
+        key=f"reports_save_dir_input_{key_prefix}",
+        help="Example: /Users/you/Documents/SIP_Reports or exports",
+    )
+    save_name = st.text_input(
+        "Filename",
+        value=filename,
+        key=f"reports_save_name_{key_prefix}_{report.get('depth')}",
+    )
+    if st.button("Save PDF to folder", key=f"save_pdf_{key_prefix}_{report.get('depth')}"):
+        try:
+            target = save_pdf_to_directory(pdf_bytes, folder, save_name)
+            st.session_state[f"reports_save_dir_{key_prefix}"] = str(Path(folder).expanduser())
+            st.success(f"Saved PDF to `{target}`")
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Could not save PDF: {exc}")
 
 
 def _render_direction_badge(direction: str, color: str, score: float) -> None:
@@ -78,7 +266,7 @@ def _render_direction_badge(direction: str, color: str, score: float) -> None:
         "yellow": COLORS["accent"],
         "red": COLORS["negative"],
     }
-    bg = color_map[color]
+    bg = color_map.get(color, COLORS["accent"])
     st.markdown(
         f"""
         <div style="border-left: 8px solid {bg}; padding: 1rem; background: #ffffff; border-radius: 0.5rem; border-top: 1px solid #d8dee6; border-right: 1px solid #d8dee6; border-bottom: 1px solid #d8dee6;">
@@ -88,22 +276,4 @@ def _render_direction_badge(direction: str, color: str, score: float) -> None:
         </div>
         """,
         unsafe_allow_html=True,
-    )
-
-
-
-def _export_placeholder(ticker: str) -> None:
-    """Show and download the complete AI summary report."""
-    st.markdown(f"### Export AI Summary Report — {ticker}")
-    st.caption("This is the complete report shown in AI summary report, prepared as plain text for export.")
-
-    with st.spinner("Preparing export..."):
-        report = build_summary_report(ticker)
-
-    st.text_area("Export preview", value=report["narrative"], height=420)
-    st.download_button(
-        "Download report as .txt",
-        data=report["narrative"],
-        file_name=f"{ticker}_ai_summary_report.txt",
-        mime="text/plain",
     )

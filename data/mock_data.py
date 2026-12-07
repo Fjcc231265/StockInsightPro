@@ -312,68 +312,34 @@ def get_sentiment_scores() -> pd.DataFrame:
 
 
 def get_insider_transactions(ticker: str = DEFAULT_TICKER, limit: int = 20) -> pd.DataFrame:
-    """Mock insider transaction table."""
-    names = [
-        "Alex Morgan",
-        "Jordan Lee",
-        "Casey Rivera",
-        "Taylor Chen",
-        "Riley Patel",
-        "Morgan Smith",
-    ]
-    titles = ["CEO", "CFO", "Director", "COO", "General Counsel", "Chief Product Officer"]
-    transaction_types = ["Acquisition", "Disposal", "Disposal", "Acquisition", "Disposal", "Acquisition"]
-    dates = pd.bdate_range(end=pd.Timestamp.today(), periods=max(limit, len(names)))[::-1]
-    rows = []
-    for index in range(min(limit, len(names))):
-        shares = int(1_000 + (index + 1) * 750)
-        share_price = 125 + index * 6.5
-        rows.append(
-            {
-                "Date": dates[index].strftime("%Y-%m-%d"),
-                "Executive": names[index],
-                "Title": titles[index],
-                "Security": "Common Stock",
-                "Type": transaction_types[index],
-                "Shares": f"{shares:,.0f}",
-                "Share Price": f"${share_price:.2f}",
-                "Value": f"${shares * share_price:,.0f}",
-            }
-        )
+    """Deprecated demo stub — insider UI must never use invented prices.
 
-    insider_df = pd.DataFrame(rows)
-    insider_df.attrs["source"] = "Mock fallback"
+    Kept only so older imports do not break. Returns an empty frame.
+    """
+    del ticker, limit
+    insider_df = pd.DataFrame(
+        columns=["Date", "Executive", "Title", "Security", "Type", "Shares", "Share Price", "Value"]
+    )
+    insider_df.attrs["source"] = "Mock disabled"
+    insider_df.attrs["message"] = "Synthetic insider transactions are disabled."
     return insider_df
 
 
 def get_key_risks() -> list[str]:
-    """Mock key risk bullets."""
-    return [
-        "Regulatory scrutiny in primary operating markets",
-        "Supply chain concentration with single-region exposure",
-        "Competitive pressure from emerging low-cost entrants",
-        "Foreign exchange headwinds on international revenue",
-    ]
+    """Deprecated — Key Risks UI must use live news only."""
+    return []
 
 
 def get_market_catalysts() -> list[str]:
-    """Mock market catalyst bullets."""
-    return [
-        "Upcoming earnings release (placeholder date)",
-        "Product launch event scheduled next quarter",
-        "Potential index rebalancing inclusion",
-        "Share buyback program expansion announcement",
-    ]
+    """Deprecated — Market Catalysts UI must use live news/earnings only."""
+    return []
 
 
 def get_ai_summary_placeholder(ticker: str) -> str:
-    """Placeholder AI-generated summary text."""
-    # TODO: Connect to LLM for real summarization
+    """Deprecated — AI summary must use live news/risks/catalysts only."""
     return (
-        f"**AI Summary (Placeholder)** — {ticker} shows mixed near-term signals. "
-        "Technical indicators suggest moderate momentum with neutral RSI. "
-        "Fundamental metrics remain above sector averages on profitability. "
-        "News sentiment is cautiously positive. This is mock content only."
+        f"### News & sentiment summary — {ticker}\n\n"
+        "**Information unavailable.** Synthetic AI summaries are disabled."
     )
 
 
@@ -572,7 +538,7 @@ def get_sector_performance() -> pd.DataFrame:
             "YTD %": ytd,
             "1Y %": np.array([31.6, 24.8, 13.5, 16.2, 8.4, 11.9, -6.1, 7.6, 4.3, -2.8, 6.2]),
             "3Y %": np.array([78.4, 42.5, 29.1, 35.7, 20.6, 24.8, 11.2, 15.9, 10.4, -8.5, 13.7]),
-            "Momentum": ["Bullish" if value > 1 else "Neutral" if value > -1 else "Bearish" for value in one_month],
+            "Momentum": ["Going up" if value > 1 else "Sideways" if value > -1 else "Going down" for value in one_month],
         }
     )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from ui.components.cards import render_metric_card
+from ui.components.cards import render_metric_card, render_score_metric
 from ui.components.charts import (
     gamma_exposure_chart,
     max_pain_chart,
@@ -13,6 +13,7 @@ from ui.components.charts import (
     options_line_chart,
 )
 from ui.components.page_router import render_ticker_submenu_page
+from services.direction_criteria import DIRECTION_CAPTION, options_direction_from_signals
 from services.market_data_service import get_quote_summary
 from services.options_data_service import (
     get_gamma_exposure,
@@ -48,7 +49,7 @@ def render(submenu: str) -> None:
         submenu,
         handlers,
         default_handler=lambda: _options_chain(ticker),
-        show_quote_cards=False,
+        show_quote_cards=True,
     )
 
 
@@ -182,7 +183,7 @@ def _has_options_data(frame) -> bool:
 
 
 def _render_ai_panel(ticker: str, focus: str) -> None:
-    """Render a deterministic options-market interpretation."""
+    """Render a deterministic options-market interpretation with a colored final lean."""
     kpis = get_options_kpis(ticker)
     if kpis.get("Error"):
         st.warning(kpis["Error"])
@@ -191,43 +192,45 @@ def _render_ai_panel(ticker: str, focus: str) -> None:
     if str(quote.get("price_source", "")).startswith("Mock"):
         st.warning("Live Alpha Vantage spot quote is unavailable. Directional read is hidden to avoid mixing mock price data.")
         return
-    price = quote["price"]
-    put_call = kpis["Put/Call Ratio"]
-    max_pain = kpis["Max Pain"]
-    iv_30d = kpis["30D IV"]
+    price = quote.get("price")
+    put_call = kpis.get("Put/Call Ratio")
+    max_pain = kpis.get("Max Pain")
+    iv_30d = kpis.get("30D IV")
+    if price is None or put_call is None or max_pain is None or iv_30d is None:
+        st.warning("Options recommendation is unavailable because put/call, max pain, IV, or spot is missing.")
+        return
+
     expected_move = price * (iv_30d / 100) / (12 ** 0.5)
-    max_pain_gap = ((max_pain - price) / price) * 100 if price else 0
-    directional_read = _options_directional_read(put_call, max_pain_gap)
+    max_pain_gap = ((max_pain - price) / price) * 100 if price else 0.0
+    recommendation, score, detail = options_direction_from_signals(float(put_call), float(max_pain_gap))
 
     primary_exp = kpis.get("Primary Expiration") or "nearest expiration"
     days_to_primary = kpis.get("Days To Primary Expiration")
     days_bit = f", ~{days_to_primary}d" if days_to_primary is not None else ""
     st.markdown("#### AI Market Interpretation")
-    st.info(
-        f"**Options market read (next ~30 days):** {directional_read}\n\n"
-        f"- Current focus: {focus}\n"
-        f"- Spot reference: ${price:.2f}\n"
-        f"- Near-term expiration used: {primary_exp}{days_bit}\n"
-        f"- Max pain (that expiry): ${max_pain:.2f} ({max_pain_gap:+.2f}% vs spot)\n"
-        f"- Put/call ratio (that expiry): {put_call:.2f}\n"
-        f"- Approx. 30D expected move: ${expected_move:.2f} ({iv_30d:.2f}% annualized IV)\n\n"
-        "Far-dated expirations (LEAPS) can show very high put/call ratios from structural hedges; "
-        "those do not by themselves define this near-term lean.\n\n"
-        f"Source: {kpis.get('Source', 'Unknown')}"
+    st.caption(DIRECTION_CAPTION)
+    render_score_metric(
+        "Options recommendation",
+        recommendation,
+        float(score),
+        tone_label=recommendation,
     )
+    st.markdown(
+        f"""
+**Options market read (next ~30 days):** {detail}
 
+- Current focus: {focus}
+- Spot reference: ${price:.2f}
+- Near-term expiration used: {primary_exp}{days_bit}
+- Max pain (that expiry): ${max_pain:.2f} ({max_pain_gap:+.2f}% vs spot)
+- Put/call ratio (that expiry): {put_call:.2f}
+- Approx. 30D expected move: ${expected_move:.2f} ({iv_30d:.2f}% annualized IV)
 
-def _options_directional_read(put_call: float, max_pain_gap: float) -> str:
-    """Classify the option market's directional message."""
-    if put_call < 0.75 and max_pain_gap > 1:
-        return "Bullish tilt. Call-side positioning and max-pain levels sit above spot."
-    if put_call > 1.15 and max_pain_gap < -1:
-        return "Bearish / defensive tilt. Put-side positioning is elevated and max pain sits below spot."
-    if abs(max_pain_gap) <= 1:
-        return "Neutral / pinning setup. Options open interest is centered close to spot."
-    if max_pain_gap > 1:
-        return "Constructive but mixed. Max pain is above spot, while put/call positioning is not strongly bullish."
-    return "Cautious but mixed. Max pain is below spot, while put/call positioning is not strongly bearish."
+Far-dated expirations (LEAPS) can show very high put/call ratios from structural hedges; those do not by themselves define this near-term lean.
+
+Source: {kpis.get('Source', 'Unknown')}
+"""
+    )
 
 
 def _options_chain(ticker: str, *, show_kpis: bool = True, show_ai: bool = True) -> None:

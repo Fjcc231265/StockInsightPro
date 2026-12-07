@@ -1,5 +1,7 @@
 """Fundamental Analysis page with submenu views."""
 
+from __future__ import annotations
+
 import streamlit as st
 
 from ui.components.page_router import render_ticker_submenu_page
@@ -212,6 +214,30 @@ def _format_eps(value: object) -> str:
 def _format_percent_value(value: object) -> str:
     """Format optional percentage values."""
     return "-" if value is None else f"{float(value):+.2f}%"
+
+
+def render_full_fundamental_analysis(ticker: str, *, key_suffix: str = "") -> None:
+    """Public entry: valuation, growth, profitability, debt, and written health analysis."""
+    suffix = f"_{key_suffix}" if key_suffix else ""
+    st.markdown("##### Valuation ratios")
+    st.dataframe(get_valuation_ratios(ticker), use_container_width=True, hide_index=True)
+
+    st.markdown("##### Growth metrics")
+    st.dataframe(get_growth_metrics(), use_container_width=True, hide_index=True)
+
+    st.markdown("##### Profitability metrics")
+    st.dataframe(get_profitability_metrics(), use_container_width=True, hide_index=True)
+
+    st.markdown("##### Debt and liquidity")
+    st.dataframe(get_debt_liquidity(), use_container_width=True, hide_index=True)
+
+    st.markdown("##### Financial health analysis")
+    with st.spinner("Analyzing financial statements..."):
+        analysis = get_written_fundamental_analysis(ticker)
+        health_label = get_fundamental_health_label(analysis)
+        _render_health_badge(health_label)
+        st.markdown(analysis)
+    st.caption(f"Fundamental deep-dive key: {ticker}{suffix}")
 
 
 def _render_financial_health_analysis(ticker: str) -> None:

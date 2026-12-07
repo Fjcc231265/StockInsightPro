@@ -10,12 +10,176 @@ import pandas as pd
 
 from analytics.technical.engine import calculate_rsi, calculate_simple_moving_average
 from data import mock_data
+from data.providers import alpha_vantage_provider
+from services.settings_service import should_use_alpha_vantage
 
 
-def summarize_news_and_sentiment(ticker: str) -> str:
-    """Return placeholder news/sentiment interpretation."""
-    # TODO: Replace with AI agent that uses news, sentiment, filings, and price context.
-    return mock_data.get_ai_summary_placeholder(ticker)
+def summarize_news_and_sentiment(ticker: str) -> dict:
+    """Return a live news/sentiment narrative grounded in current market data.
+
+    Uses Alpha Vantage news, derived key risks, and market catalysts.
+    Never falls back to mock prose.
+
+    Returns a dict with:
+    - available: bool
+    - recommendation: Going up | Sideways | Going down
+    - tone: green | yellow | red
+    - score: signed synthesis score for the colored chip
+    - markdown: narrative body
+    - message: optional unavailable detail
+    """
+    from services.direction_criteria import SIDEWAYS, news_direction_from_composite
+    from services.news_signal_service import get_key_risks, get_market_catalysts
+
+    news, news_error = _load_live_news_for_summary(ticker, limit=25)
+    risks = get_key_risks(ticker, news_limit=30, max_items=5)
+    catalysts = get_market_catalysts(ticker, news_limit=30, max_items=5)
+
+    if news is None or news.empty:
+        detail = news_error or "No live news feed returned."
+        return {
+            "available": False,
+            "recommendation": SIDEWAYS,
+            "tone": "yellow",
+            "score": 0.0,
+            "markdown": "",
+            "message": (
+                f"Information unavailable. {detail} Mock AI summaries are disabled."
+            ),
+        }
+
+    positive = int((news["Sentiment"] == "Positive").sum()) if "Sentiment" in news.columns else 0
+    neutral = int((news["Sentiment"] == "Neutral").sum()) if "Sentiment" in news.columns else 0
+    negative = int((news["Sentiment"] == "Negative").sum()) if "Sentiment" in news.columns else 0
+    total = max(positive + neutral + negative, 1)
+    composite = round(((positive * 80) + (neutral * 50) + (negative * 20)) / total, 1)
+    risk_items = risks.get("items") or []
+    catalyst_items = catalysts.get("items") or []
+    recommendation, tone, score = news_direction_from_composite(
+        composite,
+        risk_count=len(risk_items),
+        catalyst_count=len(catalyst_items),
+    )
+    source = news.attrs.get("source", "Alpha Vantage News Sentiment")
+
+    headline_lines = _selected_headline_bullets(news, ticker=ticker, limit=5)
+    risk_lines = _bullet_section(risk_items, empty="No clear live risk signals in recent news.")
+    catalyst_lines = _bullet_section(
+        catalyst_items,
+        empty="No clear live catalyst signals in recent news/earnings.",
+    )
+    takeaway = _news_net_takeaway(
+        ticker,
+        recommendation,
+        composite,
+        risk_items,
+        catalyst_items,
+    )
+
+    risk_source = risks.get("source") or "Unavailable"
+    catalyst_source = catalysts.get("source") or "Unavailable"
+
+    markdown = f"""
+### News & sentiment summary — {ticker}
+
+Generated from **live** news and event data ({source}). This is an evidence-based wrap-up, not financial advice. Mock summaries are disabled.
+
+#### 1. Overall tone
+
+Recent headline tone supports a **{recommendation}** read, with a composite score of **{composite:.0f}/100** across **{total}** live articles ({positive} positive / {neutral} neutral / {negative} negative).
+
+#### 2. Key headlines
+
+{headline_lines}
+
+#### 3. Key risks
+
+Source: {risk_source}
+
+{risk_lines}
+
+#### 4. Market catalysts
+
+Source: {catalyst_source}
+
+{catalyst_lines}
+
+#### 5. Net takeaway
+
+{takeaway}
+""".strip()
+
+    return {
+        "available": True,
+        "recommendation": recommendation,
+        "tone": tone,
+        "score": score,
+        "markdown": markdown,
+        "message": None,
+    }
+
+
+def _load_live_news_for_summary(ticker: str, limit: int = 25):
+    """Load live news only; never return mock rows."""
+    if not should_use_alpha_vantage("news") or not alpha_vantage_provider.is_configured():
+        return None, (
+            f"Live news is not configured for {ticker}, so an AI summary cannot be produced."
+        )
+    try:
+        return alpha_vantage_provider.get_news_sentiment(ticker, limit), None
+    except alpha_vantage_provider.AlphaVantageError as exc:
+        return None, f"No live news available for {ticker} ({exc})."
+
+
+def _selected_headline_bullets(news: pd.DataFrame, *, ticker: str, limit: int = 5) -> str:
+    from services.news_signal_service import filter_ticker_news
+
+    focused = filter_ticker_news(news, ticker)
+    rows = focused if focused is not None and not focused.empty else news
+    lines: list[str] = []
+    for _, row in rows.head(limit).iterrows():
+        headline = str(row.get("Headline") or "").strip() or "Untitled"
+        sentiment = str(row.get("Sentiment") or "Neutral")
+        source = str(row.get("Source") or "Unknown")
+        published = str(row.get("Published") or "").strip()
+        meta = " · ".join(bit for bit in (sentiment, source, published) if bit and bit.lower() != "unknown")
+        lines.append(f"- **{headline}** ({meta})")
+    return "\n".join(lines) if lines else "- No live headlines available."
+
+
+def _bullet_section(items: list[str], *, empty: str) -> str:
+    if not items:
+        return f"- {empty}"
+    return "\n".join(f"- {item}" for item in items)
+
+
+def _news_net_takeaway(
+    ticker: str,
+    recommendation: str,
+    composite: float,
+    risks: list[str],
+    catalysts: list[str],
+) -> str:
+    risk_count = len(risks)
+    catalyst_count = len(catalysts)
+    if recommendation == "Going up" and catalyst_count >= risk_count:
+        balance = "catalysts currently outweigh the highlighted risks"
+    elif recommendation == "Going down" and risk_count >= catalyst_count:
+        balance = "risk headlines currently outweigh the near-term catalysts"
+    elif risk_count and catalyst_count:
+        balance = "risks and catalysts are both present, so the tape looks contested"
+    elif risk_count:
+        balance = "risk headlines dominate the current news set"
+    elif catalyst_count:
+        balance = "catalyst headlines dominate the current news set"
+    else:
+        balance = "there is limited risk/catalyst structure beyond headline tone"
+
+    return (
+        f"For {ticker}, the live-news recommendation is **{recommendation}** "
+        f"(composite {composite:.0f}/100) and {balance}. "
+        "Watch whether subsequent headlines confirm the same direction before treating the news tape as decisive."
+    )
 
 
 def summarize_options_intelligence(ticker: str) -> str:

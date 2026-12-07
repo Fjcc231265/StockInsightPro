@@ -125,7 +125,6 @@ def get_options_kpis(ticker: str) -> dict:
     live_options = _get_live_options(ticker)
     if live_options is None:
         return _unavailable_kpis(_options_unavailable_reason(ticker))
-
     primary_expiration = _primary_expiration(live_options)
     primary = live_options[live_options["Expiration"] == primary_expiration].copy()
     call_oi = primary.loc[primary["Type"] == "call", "Open Interest"].fillna(0).sum()

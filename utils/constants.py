@@ -15,35 +15,39 @@ COLORS = {
     "background": "#f4f6f9",
     "card_border": "#d8dee6",
     "text_muted": "#6b7c93",
+    # Affordance for clickable controls (soft brand blue, not bright sky/cyan)
+    "clickable": "#5b8fc7",
+    "clickable_bg": "#e8eef5",
+    "clickable_text": "#1e3a5f",
 }
 
-# Main navigation sections (sidebar)
-MAIN_SECTIONS = [
-    "Home Dashboard",
-    "Market & Sector Analysis",
+# Default page when the app starts (new browser session).
+LANDING_SECTION = "Market Snapshot"
+
+SYMBOL_OVERVIEW = "Symbol overview"
+
+# Analysis hubs nested under Symbol Dashboard (formerly top-level menus).
+SYMBOL_ANALYSIS_HUBS = (
     "Technical Analysis",
     "Fundamental Analysis",
     "News & Sentiment",
     "Options Intelligence",
-    "Portfolio Watchlist",
+)
+
+# Main navigation sections (sidebar)
+MAIN_SECTIONS = [
+    LANDING_SECTION,
+    "Sector Analysis",
+    "Symbol Dashboard",
     "Scan Trades",
     "Reports",
+    "Portfolio Watchlist",
     "Settings",
     "Education",
 ]
 
-# Submenus keyed by main section
-SUBMENUS = {
-    "Home Dashboard": [
-        "Market Snapshot",
-        "Symbol Dashboard",
-    ],
-    "Market & Sector Analysis": [
-        "Market overview",
-        "Sector performance",
-        "Sector rotation",
-        "Breadth and movers",
-    ],
+# Detail views for each Symbol Dashboard analysis hub.
+DETAIL_SUBMENUS = {
     "Technical Analysis": [
         "Price chart",
         "Moving averages",
@@ -70,7 +74,7 @@ SUBMENUS = {
         "Insider transactions",
         "Key risks",
         "Market catalysts",
-        "AI summary placeholder",
+        "AI summary",
     ],
     "Options Intelligence": [
         "Options Chain Viewer",
@@ -81,6 +85,19 @@ SUBMENUS = {
         "Gamma Exposure",
         "Max Pain",
         "AI Conclusions",
+    ],
+}
+
+# Submenus keyed by main section
+SUBMENUS = {
+    "Sector Analysis": [
+        "Sector performance",
+        "Sector rotation",
+        "Breadth and movers",
+    ],
+    "Symbol Dashboard": [
+        SYMBOL_OVERVIEW,
+        *SYMBOL_ANALYSIS_HUBS,
     ],
     "Portfolio Watchlist": [
         "Add ticker",
@@ -95,8 +112,8 @@ SUBMENUS = {
         "Volume surge scan",
     ],
     "Reports": [
-        "AI summary report",
-        "Export placeholder",
+        "Market & Sector Analysis",
+        "Current Symbol",
     ],
     "Settings": [
         "API keys placeholder",

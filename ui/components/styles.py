@@ -28,6 +28,9 @@ def get_custom_css(theme_id: str | None = None) -> str:
     except Exception:  # noqa: BLE001
         pass
     container_padding = "1rem 1.25rem" if compact else "1.5rem 2rem"
+    clickable = colors.get("clickable", "#5b8fc7")
+    clickable_bg = colors.get("clickable_bg", "#e8eef5")
+    clickable_text = colors.get("clickable_text", "#1e3a5f")
     return f"""
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -40,6 +43,256 @@ def get_custom_css(theme_id: str | None = None) -> str:
             padding-top: {container_padding.split()[0]};
             padding-bottom: 2rem;
             max-width: 1400px;
+        }}
+
+        /* Clickable affordance — soft brand blue on every button / openable card */
+        div.stButton > button,
+        div[data-testid="stDownloadButton"] > button,
+        div[data-testid="stLinkButton"] > a,
+        div[data-testid="stFormSubmitButton"] > button,
+        button[kind="secondary"],
+        button[kind="primary"],
+        button[kind="secondaryFormSubmit"],
+        button[kind="primaryFormSubmit"],
+        [data-testid="stBaseButton-secondary"],
+        [data-testid="stBaseButton-primary"],
+        [data-testid="stBaseButton-secondaryFormSubmit"],
+        [data-testid="stBaseButton-primaryFormSubmit"] {{
+            background-color: {clickable_bg} !important;
+            border: 1.5px solid {clickable} !important;
+            color: {clickable_text} !important;
+            font-weight: 600 !important;
+            box-shadow: 0 1px 2px rgba(30, 58, 95, 0.12) !important;
+        }}
+        div.stButton > button:hover,
+        div[data-testid="stDownloadButton"] > button:hover,
+        div[data-testid="stLinkButton"] > a:hover,
+        div[data-testid="stFormSubmitButton"] > button:hover,
+        button[kind="secondary"]:hover,
+        button[kind="primary"]:hover,
+        button[kind="secondaryFormSubmit"]:hover,
+        button[kind="primaryFormSubmit"]:hover,
+        [data-testid="stBaseButton-secondary"]:hover,
+        [data-testid="stBaseButton-primary"]:hover,
+        [data-testid="stBaseButton-secondaryFormSubmit"]:hover,
+        [data-testid="stBaseButton-primaryFormSubmit"]:hover {{
+            background-color: {colors['secondary']} !important;
+            border-color: {colors['primary']} !important;
+            color: #ffffff !important;
+        }}
+        div.stButton > button:focus-visible,
+        div[data-testid="stDownloadButton"] > button:focus-visible,
+        div[data-testid="stFormSubmitButton"] > button:focus-visible {{
+            outline: 2px solid {clickable} !important;
+            outline-offset: 2px !important;
+        }}
+        /* Stronger fill for primary / main CTA clicks */
+        div.stButton > button[kind="primary"],
+        button[kind="primary"],
+        button[kind="primaryFormSubmit"],
+        [data-testid="stBaseButton-primary"],
+        [data-testid="stBaseButton-primaryFormSubmit"] {{
+            background-color: {colors['secondary']} !important;
+            border-color: {colors['primary']} !important;
+            color: #ffffff !important;
+        }}
+        div.stButton > button[kind="primary"]:hover,
+        button[kind="primary"]:hover,
+        [data-testid="stBaseButton-primary"]:hover {{
+            background-color: {colors['primary']} !important;
+            border-color: {colors['primary']} !important;
+            color: #ffffff !important;
+        }}
+        div.stButton > button:disabled,
+        button:disabled {{
+            opacity: 0.55 !important;
+            filter: grayscale(0.15);
+        }}
+        .sip-metric-card--clickable {{
+            background: {clickable_bg};
+            border: 1.5px solid {clickable};
+            box-shadow: 0 1px 4px rgba(30, 58, 95, 0.10);
+        }}
+
+        /* Synthesis score chips: green up / yellow sideways / red down */
+        .sip-score-metric {{
+            background: white;
+            border: 1px solid {colors['card_border']};
+            border-left: 5px solid {colors['neutral']};
+            border-radius: 8px;
+            padding: 0.7rem 0.85rem;
+            min-height: 112px;
+            display: flex;
+            flex-direction: column;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }}
+        .sip-score-metric .label {{
+            color: {colors['text_muted']};
+            font-size: 0.78rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+            min-height: 1.2em;
+        }}
+        .sip-score-metric .value {{
+            margin-top: 0.2rem;
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: {colors['primary']};
+            line-height: 1.25;
+            min-height: 2.5em;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }}
+        .sip-score-metric .score {{
+            margin-top: auto;
+            padding-top: 0.35rem;
+            min-height: 1.35em;
+            font-size: 0.95rem;
+            font-weight: 700;
+            white-space: nowrap;
+        }}
+        .sip-score-metric--green {{ border-left-color: {colors['positive']}; }}
+        .sip-score-metric--green .score {{ color: {colors['positive']}; }}
+        .sip-score-metric--yellow {{ border-left-color: {colors['accent']}; }}
+        .sip-score-metric--yellow .score {{ color: {colors['accent']}; }}
+        .sip-score-metric--red {{ border-left-color: {colors['negative']}; }}
+        .sip-score-metric--red .score {{ color: {colors['negative']}; }}
+
+        /* Tabs = clickable panels (Technical / Options / News, RSI, etc.) */
+        div[data-testid="stTabs"] [role="tablist"] {{
+            gap: 0.45rem;
+            flex-wrap: wrap;
+        }}
+        div[data-testid="stTabs"] button[role="tab"],
+        div[data-testid="stTabs"] button[data-baseweb="tab"] {{
+            background-color: {clickable_bg} !important;
+            border: 1.5px solid {clickable} !important;
+            border-radius: 8px !important;
+            color: {clickable_text} !important;
+            font-weight: 600 !important;
+            padding: 0.45rem 0.9rem !important;
+            box-shadow: 0 1px 2px rgba(30, 58, 95, 0.10) !important;
+        }}
+        div[data-testid="stTabs"] button[role="tab"]:hover,
+        div[data-testid="stTabs"] button[data-baseweb="tab"]:hover {{
+            background-color: {colors['secondary']} !important;
+            border-color: {colors['primary']} !important;
+            color: #ffffff !important;
+        }}
+        div[data-testid="stTabs"] button[role="tab"][aria-selected="true"],
+        div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] {{
+            background-color: {colors['secondary']} !important;
+            border-color: {colors['primary']} !important;
+            color: #ffffff !important;
+        }}
+        /* Hide default Streamlit tab underline so the blue chip reads clearly */
+        div[data-testid="stTabs"] [data-baseweb="tab-highlight"],
+        div[data-testid="stTabs"] [data-baseweb="tab-border"] {{
+            display: none !important;
+        }}
+
+        /* Expanders — clickable headers everywhere (Why this lean?, movers, lessons, etc.) */
+        div[data-testid="stExpander"] {{
+            border: 1.5px solid {clickable} !important;
+            border-radius: 8px !important;
+            background: {clickable_bg} !important;
+            box-shadow: 0 1px 2px rgba(30, 58, 95, 0.08) !important;
+        }}
+        div[data-testid="stExpander"] details summary,
+        div[data-testid="stExpander"] summary {{
+            color: {clickable_text} !important;
+            font-weight: 600 !important;
+            background: transparent !important;
+        }}
+        div[data-testid="stExpander"]:hover {{
+            border-color: {colors['secondary']} !important;
+        }}
+        div[data-testid="stExpander"] [data-testid="stExpanderIconChevron"],
+        div[data-testid="stExpander"] svg {{
+            color: {colors['secondary']} !important;
+            fill: {colors['secondary']} !important;
+        }}
+
+        /* Radios (horizontal pills + sidebar nav options) */
+        div[data-testid="stRadio"] label[data-baseweb="radio"],
+        div[data-testid="stRadio"] label {{
+            border: 1.5px solid transparent !important;
+            border-radius: 8px !important;
+            padding: 0.25rem 0.55rem !important;
+        }}
+        div[data-testid="stRadio"] label:hover {{
+            background-color: {clickable_bg} !important;
+            border-color: {clickable} !important;
+        }}
+        div[data-testid="stRadio"] label[data-checked="true"],
+        div[data-testid="stRadio"] label:has(input:checked) {{
+            background-color: {clickable_bg} !important;
+            border: 1.5px solid {clickable} !important;
+            color: {clickable_text} !important;
+            font-weight: 600 !important;
+        }}
+        section[data-testid="stSidebar"] div[data-testid="stRadio"] label:hover,
+        section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) {{
+            background-color: {clickable_bg} !important;
+            border-color: {clickable} !important;
+        }}
+
+        /* Select / multiselect — look tappable */
+        div[data-testid="stSelectbox"] > div > div,
+        div[data-testid="stMultiSelect"] > div > div {{
+            border: 1.5px solid {clickable} !important;
+            background-color: {clickable_bg} !important;
+            border-radius: 8px !important;
+            color: {clickable_text} !important;
+        }}
+        div[data-testid="stSelectbox"] > div > div:hover,
+        div[data-testid="stMultiSelect"] > div > div:hover {{
+            border-color: {colors['secondary']} !important;
+        }}
+
+        /* Checkboxes */
+        div[data-testid="stCheckbox"] label {{
+            border-radius: 6px !important;
+            padding: 0.15rem 0.35rem !important;
+        }}
+        div[data-testid="stCheckbox"] label:hover {{
+            background-color: {clickable_bg} !important;
+        }}
+
+        /* File uploader dropzone */
+        div[data-testid="stFileUploader"] section,
+        div[data-testid="stFileUploader"] [data-testid="stFileUploaderDropzone"] {{
+            border: 1.5px dashed {clickable} !important;
+            background-color: {clickable_bg} !important;
+            border-radius: 8px !important;
+        }}
+
+        /* Popover triggers */
+        div[data-testid="stPopover"] > button,
+        [data-testid="stPopoverButton"] {{
+            background-color: {clickable_bg} !important;
+            border: 1.5px solid {clickable} !important;
+            color: {clickable_text} !important;
+            font-weight: 600 !important;
+        }}
+
+        /* Number/date/text inputs that open interaction — soft blue border cue */
+        div[data-testid="stNumberInput"] input,
+        div[data-testid="stTextInput"] input,
+        div[data-testid="stDateInput"] input,
+        div[data-testid="stTextArea"] textarea {{
+            border: 1.5px solid {clickable} !important;
+            border-radius: 8px !important;
+        }}
+        div[data-testid="stNumberInput"] input:focus,
+        div[data-testid="stTextInput"] input:focus,
+        div[data-testid="stDateInput"] input:focus,
+        div[data-testid="stTextArea"] textarea:focus {{
+            border-color: {colors['secondary']} !important;
+            box-shadow: 0 0 0 1px {clickable} !important;
         }}
 
         /* App header (section title only — wordmark is in sidebar) */
@@ -101,6 +354,103 @@ def get_custom_css(theme_id: str | None = None) -> str:
         .sip-metric-card .delta.positive {{ color: {colors['positive']}; }}
         .sip-metric-card .delta.negative {{ color: {colors['negative']}; }}
         .sip-metric-card .delta.neutral {{ color: {colors['neutral']}; }}
+        .sip-metric-card .momentum {{
+            margin-top: 0.35rem;
+            font-size: 0.8rem;
+            color: {colors['text_muted']};
+            white-space: nowrap;
+        }}
+        /* Equal-height sector ETF cards so momentum + Open buttons share one baseline */
+        .sip-metric-card--equal {{
+            display: flex;
+            flex-direction: column;
+            min-height: 148px;
+        }}
+        .sip-metric-card--equal .label {{
+            min-height: 2.6em;
+            line-height: 1.3em;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+            text-transform: none;
+            letter-spacing: 0.02em;
+        }}
+        .sip-metric-card--equal .value {{
+            min-height: 1.55em;
+            line-height: 1.55em;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }}
+        .sip-metric-card--equal .delta {{
+            min-height: 1.25em;
+            line-height: 1.25em;
+        }}
+        .sip-metric-card--equal .delta-spacer {{
+            visibility: hidden;
+            user-select: none;
+        }}
+        .sip-metric-card--equal .momentum {{
+            margin-top: auto;
+            padding-top: 0.35rem;
+            min-height: 1.35em;
+        }}
+        /* Compact equal-height quote KPI row (Last Price / Day Change / Volume / Sector) */
+        .sip-metric-card--quote {{
+            min-height: 104px;
+        }}
+        .sip-metric-card--quote .label {{
+            min-height: 1.3em;
+            line-height: 1.3em;
+            -webkit-line-clamp: 1;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }}
+
+        /* Equal-height takeaway direction chips (Tech / Opt captions aligned) */
+        .sip-takeaway-chip {{
+            background: white;
+            border: 1px solid {colors['card_border']};
+            border-radius: 8px;
+            padding: 0.75rem 0.85rem;
+            min-height: 118px;
+            display: flex;
+            flex-direction: column;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }}
+        .sip-takeaway-chip .label {{
+            color: {colors['text_muted']};
+            font-size: 0.78rem;
+            font-weight: 500;
+            min-height: 1.3em;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }}
+        .sip-takeaway-chip .value {{
+            color: {colors['primary']};
+            font-size: 1.15rem;
+            font-weight: 700;
+            margin-top: 0.2rem;
+            white-space: nowrap;
+        }}
+        .sip-takeaway-chip .delta {{
+            font-size: 0.85rem;
+            white-space: nowrap;
+        }}
+        .sip-takeaway-chip .delta.positive {{ color: {colors['positive']}; }}
+        .sip-takeaway-chip .delta.negative {{ color: {colors['negative']}; }}
+        .sip-takeaway-chip .delta.neutral {{ color: {colors['neutral']}; }}
+        .sip-takeaway-chip .tape {{
+            margin-top: auto;
+            padding-top: 0.4rem;
+            min-height: 1.35em;
+            font-size: 0.78rem;
+            color: {colors['text_muted']};
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }}
 
         /* Compact native Streamlit metrics used inside panels */
         [data-testid="stMetricValue"] {{

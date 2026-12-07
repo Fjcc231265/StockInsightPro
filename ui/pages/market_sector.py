@@ -1,6 +1,8 @@
-"""Market and sector analysis page."""
+"""Sector analysis page."""
 
 from __future__ import annotations
+
+import math
 
 import plotly.graph_objects as go
 import streamlit as st
@@ -8,31 +10,40 @@ import streamlit as st
 from services.market_data_service import (
     get_market_breadth,
     get_market_data_status,
-    get_market_overview,
+    get_quote_summary,
     get_sector_performance,
     get_sector_rotation_history,
     get_top_movers_by_direction,
 )
-from ui.components.cards import render_metric_card
+from services.report_summary_service import DEFAULT_SECTOR_ETFS, build_etf_directional_summary, build_sector_net_takeaway
+from ui.components.cards import render_metric_card, render_score_metric
 from ui.components.page_router import render_submenu_page
+from ui.pages.news import render_full_news_sentiment_analysis
+from ui.pages.options_intelligence import render_full_options_analysis
+from ui.pages.technical import render_full_technical_price_analysis
 from utils.constants import COLORS
-from utils.helpers import format_percent
+from utils.helpers import change_color_class, format_large_number, format_percent, metric_score_delta
+
+_DIRECTION_COLORS = {
+    "green": "#1a7f4e",
+    "yellow": "#c9a227",
+    "red": "#c0392b",
+}
 
 
 def render(submenu: str) -> None:
-    """Route market and sector analysis submenu."""
+    """Route sector analysis submenu."""
     handlers = {
-        "Market overview": _market_overview,
         "Sector performance": _sector_performance,
         "Sector rotation": _sector_rotation,
         "Breadth and movers": _breadth_and_movers,
     }
     render_submenu_page(
-        "Market & Sector Analysis",
+        "Sector Analysis",
         submenu,
         handlers,
-        default_handler=_market_overview,
-        subtitle=f"View: {submenu or 'Market overview'} · Source: {get_market_data_status()}",
+        default_handler=_sector_performance,
+        subtitle=f"View: {submenu or 'Sector performance'} · Source: {get_market_data_status()}",
     )
 
 
@@ -48,66 +59,37 @@ def _load_sector_rotation(force_refresh: bool = False) -> None:
         st.session_state.sector_rotation_df = get_sector_rotation_history(force_refresh=force_refresh)
 
 
-def _market_overview() -> None:
-    """Render broad market, sector, and mover overview."""
-    overview = get_market_overview()
-    cols = st.columns(len(overview))
-    for i, row in overview.iterrows():
-        with cols[i]:
-            value = f"{row['Value']:,.2f}" if row["Index"] != "VIX" else f"{row['Value']:.2f}"
-            render_metric_card(
-                row["Index"],
-                value,
-                delta=format_percent(row["Change %"]),
-                delta_value=row["Change %"],
-            )
-
-    st.caption(f"Index source: {overview.attrs.get('source', get_market_data_status())}")
-    st.divider()
-
-    st.markdown("**Breadth & Top Movers**")
-    st.caption("Load this section only when needed because it may refresh live Alpha Vantage mover data.")
-    if st.button("Load breadth and top movers", key="market_overview_load_breadth"):
-        st.session_state.market_overview_show_breadth = True
-    if st.session_state.get("market_overview_show_breadth", False):
-        _render_breadth_and_movers()
-    st.divider()
-
-    st.markdown("**Sector Performance**")
-    st.caption("Load sector performance only when needed; cold refresh can require multiple sector ETF calls.")
-    if st.button("Load sector performance", key="market_overview_load_sector"):
-        st.session_state.market_overview_show_sector = True
-        if "sector_performance_df" not in st.session_state:
-            _load_sector_performance()
-
-    if not st.session_state.get("market_overview_show_sector", False):
-        st.info("Sector performance is available on demand, or directly from the Sector performance submenu.")
-        return
-
-    if "sector_performance_df" not in st.session_state:
-        _load_sector_performance()
-
-    sector_df = _format_sector_performance(st.session_state.sector_performance_df)
-    st.caption(f"Sector source: {sector_df.attrs.get('source', 'Unknown')} · cached snapshot")
-    chart_df = sector_df.sort_values("1D %", ascending=True)
-    st.plotly_chart(_sector_performance_chart(chart_df, "1D %"), use_container_width=True)
-    sector_columns = _sector_display_columns(sector_df)
-    _render_sector_dataframe(sector_df.sort_values("1D %", ascending=False), sector_columns)
-
-
 def _sector_performance() -> None:
-    """Render ranked sector performance table and bar chart."""
+    """Sector ETF cards + net takeaway, then ranked performance chart/table."""
     if "sector_performance_df" not in st.session_state:
         _load_sector_performance()
 
-    refresh_col, _ = st.columns([1, 3])
-    with refresh_col:
-        if st.button("Refresh sector performance"):
-            _load_sector_performance(force_refresh=True)
-            st.rerun()
-
     sector_df = _format_sector_performance(st.session_state.sector_performance_df)
-    st.caption(f"Sector source: {sector_df.attrs.get('source', 'Unknown')}")
+
+    _render_sector_net_takeaway(sector_df)
+    _render_sector_etf_cards(sector_df)
+
+    selected = st.session_state.get("sector_selected_etf")
+    if selected:
+        st.divider()
+        _render_selected_sector_detail(str(selected), sector_df)
+    else:
+        st.info(
+            "Open a sector ETF card for technical + options synthesis, then deepen into full "
+            "Technical, Options, and News & Sentiment analysis."
+        )
+
+    st.divider()
+    st.markdown("##### Sector performance chart")
+    refresh_col, source_col = st.columns([1, 3])
+    with refresh_col:
+        if st.button("Refresh sector performance", key="sector_refresh_performance"):
+            _load_sector_performance(force_refresh=True)
+            st.session_state.pop("sector_net_takeaway", None)
+            st.rerun()
+    with source_col:
+        st.caption(f"Sector source: {sector_df.attrs.get('source', 'Unknown')}")
+
     timeframe_options = [column for column in ["1D %", "1W %", "1M %", "YTD %", "1Y %", "3Y %"] if column in sector_df]
     selected_timeframe = st.selectbox(
         "Performance timeframe",
@@ -121,6 +103,329 @@ def _sector_performance() -> None:
     sector_columns = _sector_display_columns(sector_df)
     sorted_sector_df = sector_df.sort_values(selected_timeframe, ascending=False).reset_index(drop=True)
     _render_sector_dataframe(sorted_sector_df, sector_columns)
+
+
+def _render_sector_net_takeaway(sector_df) -> None:
+    """One-screen sector lean from performance leadership + optional tech/options tape."""
+    cache_key = "sector_net_takeaway"
+    st.markdown("##### Net sector takeaway")
+    st.caption(
+        "Synthesizes Alpha Vantage sector-ETF performance leadership with technical + near-term options "
+        "leans for XLK, XLC, XLY, XLF, XLV, XLI, XLE, XLP, XLU, XLRE, and XLB — before opening any card. "
+        "This can take a few minutes on a cold cache."
+    )
+
+    col_load, col_refresh = st.columns([2, 1])
+    with col_load:
+        load_clicked = st.button(
+            "Build sector takeaway",
+            key="sector_build_takeaway",
+            type="primary",
+            use_container_width=True,
+        )
+    with col_refresh:
+        refresh_clicked = st.button(
+            "Refresh",
+            key="sector_refresh_takeaway",
+            use_container_width=True,
+            disabled=cache_key not in st.session_state,
+        )
+
+    if refresh_clicked:
+        st.session_state.pop(cache_key, None)
+        for symbol in DEFAULT_SECTOR_ETFS:
+            st.session_state.pop(f"sector_etf_summary_{symbol}", None)
+        st.rerun()
+
+    if load_clicked or cache_key in st.session_state:
+        if cache_key not in st.session_state:
+            status = st.empty()
+            progress = st.progress(0.0, text="Building full sector takeaway...")
+            try:
+                def _progress(message: str, *, step: int | None = None, total: int | None = None) -> None:
+                    status.caption(message)
+                    if step is not None and total:
+                        progress.progress(min(1.0, float(step) / float(total)), text=message)
+
+                status.caption(
+                    "Building full sector takeaway (performance + technical D/W/M + options) for 11 ETFs..."
+                )
+                takeaway = build_sector_net_takeaway(sector_df, progress_callback=_progress, deep=True)
+                st.session_state[cache_key] = takeaway
+                for report in takeaway.get("etfs", []):
+                    ticker = str(report.get("ticker", "")).upper()
+                    if ticker and report.get("direction") != "Unavailable":
+                        st.session_state[f"sector_etf_summary_{ticker}"] = report
+                status.empty()
+                progress.empty()
+            except Exception as exc:  # noqa: BLE001
+                status.empty()
+                progress.empty()
+                st.error(f"Could not build sector takeaway: {exc}")
+                return
+
+        takeaway = st.session_state[cache_key]
+        color = _DIRECTION_COLORS.get(str(takeaway.get("color", "yellow")), "#c9a227")
+        st.markdown(
+            f"""
+            <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                        padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
+                <div style="font-size:18px;font-weight:700;color:{color};">{takeaway.get("headline", "")}</div>
+                <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
+                    {takeaway.get("recommendation", "")}
+                </div>
+                <div style="margin-top:10px;font-size:12px;color:#6b7c93;">
+                    Composite {float(takeaway.get("composite", 0)):+.2f}
+                    · Performance {float(takeaway.get("performance_score", 0)):+.2f}
+                    · ETF avg {float(takeaway.get("etf_avg", 0)):+.2f}
+                    · Deep {int(takeaway.get("deep_ok", 0))}/{int(takeaway.get("deep_total", 0))}
+                    · {float(takeaway.get("elapsed_seconds", 0)):.0f}s
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        performance = takeaway.get("performance") or {}
+        if performance.get("summary"):
+            st.caption(str(performance["summary"]))
+        if takeaway.get("coverage_note"):
+            st.caption(str(takeaway["coverage_note"]))
+
+        etfs = takeaway.get("etfs") or []
+        if etfs:
+            # Equal-height chips so Tech/Opt captions share one baseline across the row.
+            for start in range(0, len(etfs), 4):
+                chunk = etfs[start : start + 4]
+                cols = st.columns(4)
+                for i, report in enumerate(chunk):
+                    with cols[i]:
+                        _render_takeaway_direction_chip(report)
+        elif takeaway.get("deep") is False:
+            st.warning(
+                "Deep technical + options tape did not return usable ETF reports. "
+                "The headline above is based mainly on sector performance leadership."
+            )
+    else:
+        st.info(
+            "Click **Build sector takeaway** for the net sector read (performance + tech/options) "
+            "before opening any card."
+        )
+
+
+def _render_takeaway_direction_chip(report: dict) -> None:
+    """Compact equal-height chip for sector takeaway tech/options lean."""
+    tech = report.get("technical") or {}
+    opts = report.get("options") or {}
+    ticker = str(report.get("ticker", "ETF"))
+    sector_name = str(report.get("sector") or "")
+    label = f"{ticker}" + (f" · {sector_name.split()[0]}" if sector_name else "")
+    direction = str(report.get("direction", "—"))
+    score = float(report.get("score", 0.0))
+    delta_txt = metric_score_delta(score) or "0.0"
+    tape = (
+        f"Tech {str(tech.get('label', 'Sideways'))} · "
+        f"Opt {str(opts.get('label', 'Sideways'))}"
+    )
+    st.markdown(
+        f"""
+        <div class="sip-takeaway-chip">
+            <div class="label">{label}</div>
+            <div class="value">{direction}</div>
+            <div class="delta {change_color_class(score)}">{delta_txt}</div>
+            <div class="tape">{tape}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_sector_etf_cards(sector_df) -> None:
+    """Render clickable sector ETF cards (same style as Market Snapshot index cards)."""
+    st.markdown("<div style='height:1.25rem;'></div>", unsafe_allow_html=True)
+    st.markdown("##### Sector ETF cards")
+    st.caption(
+        "Each card is an Alpha Vantage sector ETF proxy used in the chart below. "
+        "Open one for technical + options synthesis and optional full analysis."
+    )
+    if sector_df is None or sector_df.empty:
+        st.warning("No sector ETF performance rows available.")
+        return
+
+    rows = sector_df.to_dict(orient="records")
+    for start in range(0, len(rows), 4):
+        chunk = rows[start : start + 4]
+        cols = st.columns(4)
+        for i, row_map in enumerate(chunk):
+            symbol = str(row_map.get("ETF", "")).strip().upper()
+            sector = str(row_map.get("Sector", symbol))
+            price = row_map.get("Price")
+            day_change = _safe_float(row_map.get("1D %"))
+            ytd_change = _safe_float(row_map.get("YTD %"))
+            momentum = str(row_map.get("Momentum", "") or "")
+            with cols[i]:
+                try:
+                    price_txt = f"{float(price):,.2f}"
+                except (TypeError, ValueError):
+                    price_txt = "—"
+                render_metric_card(
+                    f"{sector} · {symbol}",
+                    price_txt,
+                    delta=None if day_change is None else f"Day {format_percent(day_change)}",
+                    delta_value=day_change or 0.0,
+                    secondary_delta=None if ytd_change is None else f"YTD {format_percent(ytd_change)}",
+                    secondary_delta_value=ytd_change or 0.0,
+                    momentum=f"Momentum: {momentum}" if momentum else "Momentum: —",
+                    equalize=True,
+                    clickable=True,
+                )
+                selected = st.session_state.get("sector_selected_etf") == symbol
+                if st.button(
+                    f"Open {symbol}",
+                    key=f"sector_open_{symbol}",
+                    use_container_width=True,
+                    type="primary" if selected else "secondary",
+                ):
+                    st.session_state.sector_selected_etf = symbol
+                    st.session_state.pop(f"sector_etf_analysis_{symbol}", None)
+                    # Keep synthesis if takeaway already seeded it; otherwise rebuild on open.
+                    st.rerun()
+
+
+def _render_selected_sector_detail(symbol: str, sector_df) -> None:
+    """Sector ETF detail: synthesis first, then optional full technical / options / sentiment."""
+    quote = get_quote_summary(symbol)
+    sector_name = _sector_label(sector_df, symbol)
+    st.markdown(f"##### Sector ETF focus — {symbol}")
+    st.caption(
+        f"{sector_name} · {quote.get('name', symbol)} · "
+        f"Price source: {quote.get('price_source', 'Unknown')} · "
+        "Fundamentals omitted for ETFs."
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Price", f"${quote['price']:.2f}", format_percent(quote["change_pct"]))
+    with c2:
+        st.metric("Volume", format_large_number(quote["volume"]))
+    with c3:
+        st.metric("Sector", sector_name)
+    with c4:
+        if st.button("Close sector detail", key=f"sector_close_{symbol}"):
+            st.session_state.pop("sector_selected_etf", None)
+            st.session_state.pop(f"sector_etf_analysis_{symbol}", None)
+            st.rerun()
+
+    _render_sector_etf_synthesis(symbol)
+
+    analysis_key = f"sector_etf_analysis_{symbol}"
+    if st.button(
+        "Open full Technical, Options & Sentiment analysis",
+        key=f"sector_analyze_{symbol}",
+        type="primary",
+    ):
+        st.session_state[analysis_key] = True
+
+    if not st.session_state.get(analysis_key):
+        st.caption(
+            "Need more detail? Open Technical Analysis, Options Intelligence, and News & Sentiment for this sector ETF."
+        )
+        return
+
+    technical_tab, options_tab, sentiment_tab = st.tabs(
+        ["Technical Analysis", "Options Intelligence", "News & Sentiment"]
+    )
+    with technical_tab:
+        render_full_technical_price_analysis(symbol, key_suffix=f"sector_etf_{symbol}")
+    with options_tab:
+        render_full_options_analysis(symbol)
+    with sentiment_tab:
+        render_full_news_sentiment_analysis(symbol, key_suffix=f"sector_etf_{symbol}")
+
+    st.caption("This is analytical commentary only, not financial advice.")
+
+
+def _render_sector_etf_synthesis(symbol: str) -> None:
+    """Show invest/wait lean from technical + options scores before deep dive."""
+    cache_key = f"sector_etf_summary_{symbol}"
+    if cache_key not in st.session_state:
+        with st.spinner(f"Building technical + options synthesis for {symbol}..."):
+            try:
+                st.session_state[cache_key] = build_etf_directional_summary(symbol)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not build ETF synthesis for {symbol}: {exc}")
+                return
+
+    summary = st.session_state[cache_key]
+    color = _DIRECTION_COLORS.get(str(summary.get("color", "yellow")), "#c9a227")
+    direction = summary.get("direction", "Sideways")
+    tech = summary.get("technical") or {}
+    opts = summary.get("options") or {}
+    composite = float(summary.get("score", 0.0))
+    tech_score = float(tech.get("score", 0.0))
+    opts_score = float(opts.get("score", 0.0))
+
+    st.markdown("**Directional synthesis (Technical + Options)**")
+    st.markdown(
+        f"""
+        <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                    padding:12px 14px;margin:8px 0 12px 0;background:#ffffff;">
+            <div style="font-size:18px;font-weight:700;color:{color};">{direction}</div>
+            <div style="margin-top:4px;font-weight:600;">{summary.get("stance", "")}</div>
+            <div style="margin-top:8px;color:#5a6a7a;">{summary.get("opinion", "")}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        render_score_metric(
+            "Technical",
+            str(tech.get("label", "Sideways")),
+            tech_score,
+            tone_label=str(tech.get("label", "Sideways")),
+        )
+    with m2:
+        render_score_metric(
+            "Options",
+            str(opts.get("label", "Sideways")),
+            opts_score,
+            tone_label=str(opts.get("label", "Sideways")),
+        )
+    with m3:
+        render_score_metric("Composite", direction, composite, tone_label=direction)
+    with st.expander("Why this lean?", expanded=False):
+        st.write(f"**Technical ({tech_score:+.1f}):** {tech.get('takeaway', '')}")
+        st.write(f"**Options ({opts_score:+.1f}):** {opts.get('takeaway', '')}")
+        st.caption(
+            f"Composite {composite:+.1f} = Technical + Options. Fundamentals are not used for ETFs."
+        )
+
+    if st.button("Refresh synthesis", key=f"sector_refresh_etf_summary_{symbol}"):
+        st.session_state.pop(cache_key, None)
+        st.rerun()
+
+
+def _sector_label(sector_df, symbol: str) -> str:
+    """Human sector name for an ETF proxy."""
+    if sector_df is None or sector_df.empty or "ETF" not in sector_df.columns:
+        return symbol
+    matches = sector_df[sector_df["ETF"].astype(str).str.upper() == symbol.upper()]
+    if matches.empty or "Sector" not in matches.columns:
+        return symbol
+    return str(matches.iloc[0]["Sector"])
+
+
+def _safe_float(value) -> float | None:
+    """Parse a numeric cell, treating NaN as missing."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number):
+        return None
+    return number
 
 
 def _sector_display_columns(sector_df) -> list[str]:
@@ -165,9 +470,9 @@ def _render_sector_momentum_explanation() -> None:
     """Explain sector momentum classification."""
     st.info(
         "**Momentum calculation:** Momentum is based on each sector ETF proxy's 1-month performance. "
-        "If `1M %` is above `+1.00%`, the sector is labeled **Bullish**. "
-        "If `1M %` is between `-1.00%` and `+1.00%`, it is labeled **Neutral / Sideways**. "
-        "If `1M %` is below `-1.00%`, it is labeled **Bearish**. "
+        "If `1M %` is above `+1.00%`, the sector is labeled **Going up**. "
+        "If `1M %` is between `-1.00%` and `+1.00%`, it is labeled **Sideways**. "
+        "If `1M %` is below `-1.00%`, it is labeled **Going down**. "
         "Sector data is cached on disk for faster navigation (22 compact API calls: daily + monthly per ETF)."
     )
 
