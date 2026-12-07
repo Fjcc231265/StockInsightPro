@@ -23,7 +23,12 @@ from services.direction_criteria import (
     overall_symbol_direction,
 )
 from services.fundamental_data_service import get_fundamental_health_label, get_written_fundamental_analysis
-from services.market_data_service import get_quote_summary, get_vix_market_read
+from services.market_data_service import (
+    get_cost_of_money_read,
+    get_credit_stress_read,
+    get_quote_summary,
+    get_vix_market_read,
+)
 from services.news_data_service import get_news_sentiment_summary
 from services.options_data_service import get_options_kpis
 from services.technical_data_service import get_technical_trend_label, get_written_technical_analysis
@@ -231,6 +236,42 @@ def build_market_net_takeaway(
     vix = get_vix_market_read(periods=90)
     vix_score, vix_note = _vix_to_market_score(vix)
 
+    _emit("Reading cost of money + labor (Treasury, CPI, Brent, NFP, unemployment)...")
+    try:
+        cost_of_money = get_cost_of_money_read()
+    except Exception as exc:  # noqa: BLE001
+        cost_of_money = {
+            "available": False,
+            "score": 0.0,
+            "regime": "Unavailable",
+            "headline": "Cost of money: unavailable",
+            "interpretation": str(exc),
+            "regime_color": "yellow",
+            "labor": {
+                "available": False,
+                "score": 0.0,
+                "regime": "Unavailable",
+                "headline": "Labor market: unavailable",
+            },
+        }
+    rates_score = float(cost_of_money.get("score") or 0.0)
+    labor = cost_of_money.get("labor") or {}
+    labor_score = float(labor.get("score") or 0.0)
+
+    _emit("Reading High Yield OAS credit-stress backdrop (FRED)...")
+    try:
+        credit_stress = get_credit_stress_read()
+    except Exception as exc:  # noqa: BLE001
+        credit_stress = {
+            "available": False,
+            "score": 0.0,
+            "regime": "Unavailable",
+            "headline": "Credit stress: unavailable",
+            "interpretation": str(exc),
+            "regime_color": "yellow",
+        }
+    credit_score = float(credit_stress.get("score") or 0.0)
+
     for index, symbol in enumerate(etfs, start=1):
         _emit(f"Full technical + options for {symbol} ({index}/{len(etfs)})...")
         try:
@@ -254,9 +295,22 @@ def build_market_net_takeaway(
         sum(float(r.get("score", 0.0)) for r in usable) / len(usable) if usable else 0.0
     )
 
-    # Weight: index ETFs dominate; VIX adjusts risk appetite.
-    composite = round(0.75 * etf_avg + 0.25 * vix_score, 2)
-    headline, color, recommendation = _market_net_recommendation(composite, etf_reports, vix)
+    # ETFs dominate; VIX/rates get a bit more than credit; labor is lower-frequency so lighter.
+    composite = round(
+        0.50 * etf_avg
+        + 0.15 * vix_score
+        + 0.15 * rates_score
+        + 0.08 * labor_score
+        + 0.12 * credit_score,
+        2,
+    )
+    headline, color, recommendation = _market_net_recommendation(
+        composite,
+        etf_reports,
+        vix,
+        cost_of_money=cost_of_money,
+        credit_stress=credit_stress,
+    )
     _emit("Market takeaway ready.")
 
     return {
@@ -268,6 +322,11 @@ def build_market_net_takeaway(
         "vix_score": vix_score,
         "vix_note": vix_note,
         "vix": vix,
+        "rates_score": rates_score,
+        "labor_score": labor_score,
+        "credit_score": credit_score,
+        "cost_of_money": cost_of_money,
+        "credit_stress": credit_stress,
         "etfs": etf_reports,
     }
 
@@ -312,48 +371,101 @@ def _market_net_recommendation(
     composite: float,
     etf_reports: list[dict[str, Any]],
     vix: dict[str, Any],
+    *,
+    cost_of_money: dict[str, Any] | None = None,
+    credit_stress: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
     """One-line market state + actionable lean for the snapshot header."""
     bullish = sum(1 for r in etf_reports if r.get("direction") == GOING_UP)
     bearish = sum(1 for r in etf_reports if r.get("direction") == GOING_DOWN)
     regime = str(vix.get("regime", "Unknown"))
+    rates = cost_of_money or {}
+    credit = credit_stress or {}
+    rates_regime = str(rates.get("regime") or "Unavailable")
+    labor = rates.get("labor") or {}
+    labor_regime = str(labor.get("regime") or "Unavailable")
+    labor_scenario = str(labor.get("scenario") or "")
+    credit_regime = str(credit.get("regime") or "Unavailable")
+    hy = credit.get("high_yield_oas") or {}
+    ten_year = (rates.get("treasury_10y") or {}).get("value")
+    rates_bit = (
+        f" Cost of money: {rates_regime}"
+        + (f" (10Y {float(ten_year):.2f}%)" if ten_year is not None else "")
+        + "."
+    )
+    labor_bit = (
+        f" Labor: {labor_regime}"
+        + (f" ({labor_scenario})" if labor_scenario and labor_scenario != "Unavailable" else "")
+        + "."
+    )
+    credit_bit = (
+        f" Credit: {credit_regime}"
+        + (f" (HY OAS {float(hy['value_bp']):.0f} bp)" if hy.get("value_bp") is not None else "")
+        + "."
+    )
+    elevated_rates = bool(rates.get("elevated_10y")) or "elevated" in rates_regime.lower()
+    labor_stress = any(
+        token in labor_regime.lower()
+        for token in ("hawkish", "soft labor", "uncomfortable", "demand risk", "rate-pressure")
+    ) and float(labor.get("score") or 0.0) <= -0.35
+    credit_stress_flag = float(credit.get("score") or 0.0) <= -0.4 or any(
+        token in credit_regime.lower() for token in ("severe", "elevated systemic", "rising systemic")
+    )
     labels = ", ".join(
         f"{r.get('ticker')}: {r.get('direction')}" for r in etf_reports if r.get("ticker")
     )
 
-    if composite >= 0.7 and "elevated" not in regime.lower() and "high" not in regime.lower() and "extreme" not in regime.lower():
+    if (
+        composite >= 0.7
+        and "elevated" not in regime.lower()
+        and "high" not in regime.lower()
+        and "extreme" not in regime.lower()
+        and not elevated_rates
+        and not labor_stress
+        and not credit_stress_flag
+    ):
         return (
             "Market lean: constructive / risk-on",
             "green",
-            f"Index ETFs and VIX jointly support selective long exposure ({bullish} bullish / {bearish} bearish among SPY·QQQ·DIA). "
-            f"VIX regime: {regime}. Detail: {labels}.",
+            f"Index ETFs, VIX, rates, labor, and credit jointly support selective long exposure "
+            f"({bullish} bullish / {bearish} bearish among SPY·QQQ·DIA). "
+            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
         )
-    if composite <= -0.7 or "extreme" in regime.lower() or "high fear" in regime.lower():
+    if (
+        composite <= -0.7
+        or "extreme" in regime.lower()
+        or "high fear" in regime.lower()
+        or elevated_rates
+        or labor_stress
+        or credit_stress_flag
+    ):
         return (
             "Market lean: defensive / risk-off",
             "red",
-            f"Evidence points to elevated stress or weak tape — avoid initiating new long index positions for now. "
-            f"VIX regime: {regime}. Detail: {labels}.",
+            f"Evidence points to elevated stress across tape, rates, labor, and/or credit markets — "
+            f"avoid initiating new long index positions for now. "
+            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
         )
     if composite <= -0.25:
         return (
             "Market lean: cautious / mixed-to-soft",
             "yellow",
             f"Tape is soft or mixed; prefer waiting or defined-risk only rather than aggressive new longs. "
-            f"VIX regime: {regime}. Detail: {labels}.",
+            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
         )
     if composite >= 0.25:
         return (
             "Market lean: mildly constructive",
             "green",
-            f"Bias mildly favors longs, but confirmation still matters — size carefully. "
-            f"VIX regime: {regime}. Detail: {labels}.",
+            f"Bias mildly favors longs, but confirmation still matters — size carefully and respect rates, labor, and credit. "
+            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
         )
     return (
         "Market lean: sideways / no clear edge",
         "yellow",
-        f"SPY, QQQ, DIA and VIX do not agree on a clean direction — wait for clearer confirmation before adding risk. "
-        f"VIX regime: {regime}. Detail: {labels}.",
+        f"SPY, QQQ, DIA, VIX, rates, labor, and credit signals do not agree on a clean direction — "
+        f"wait for clearer confirmation before adding risk. "
+        f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
     )
 
 

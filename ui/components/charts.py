@@ -141,7 +141,7 @@ def volume_bar_chart(df: pd.DataFrame, ticker: str) -> go.Figure:
     fig = go.Figure(
         go.Bar(x=df["Date"], y=df["Volume"], marker_color=colors, name="Volume")
     )
-    fig.update_layout(**_base_layout(f"{ticker} — Volume (Mock)"))
+    fig.update_layout(**_base_layout(f"{ticker} — Volume"))
     return fig
 
 
@@ -353,7 +353,7 @@ def vix_regime_history_chart(
 def comparison_bar_chart(df: pd.DataFrame, metric: str) -> go.Figure:
     """Grouped bar chart for stock comparison."""
     fig = go.Figure(go.Bar(x=df["Ticker"], y=df[metric], marker_color=COLORS["secondary"]))
-    fig.update_layout(**_base_layout(f"Comparison — {metric} (Mock)", height=350))
+    fig.update_layout(**_base_layout(f"Comparison — {metric}", height=350))
     return fig
 
 

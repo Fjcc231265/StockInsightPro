@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import math
 
+import pandas as pd
 import streamlit as st
 
 from services.market_data_service import (
+    get_cost_of_money_read,
+    get_credit_stress_read,
     get_market_data_status,
     get_market_overview,
     get_price_history,
@@ -48,56 +51,18 @@ _DIRECTION_COLORS = {
 }
 
 
-def render_market_snapshot() -> None:
-    """Top-level Market Snapshot page."""
-    _render_market_snapshot()
+def render_market_snapshot(submenu: str | None = None) -> None:
+    """Top-level Market Snapshot page with Live Snapshot / playbook submenus."""
+    selected = submenu or st.session_state.get("submenu") or "Live Snapshot"
+    if selected == "Market Lean playbook":
+        _render_market_lean_playbook()
+    else:
+        _render_market_snapshot()
 
 
 def render_symbol_dashboard() -> None:
     """Top-level Symbol Dashboard page."""
     _render_symbol_dashboard()
-
-
-def render(submenu: str | None = None) -> None:
-    """Backward-compatible router for older callers."""
-    selected = submenu or st.session_state.get("main_section") or "Market Snapshot"
-    if selected == "Symbol Dashboard":
-        render_symbol_dashboard()
-    else:
-        render_market_snapshot()
-
-
-def _render_market_snapshot() -> None:
-    """Market-only page: index ETFs, movers, and focused ETF analysis — no stock symbol panel."""
-    st.markdown("#### Market Snapshot")
-    st.caption(f"Broad market view — source: {get_market_data_status()}")
-
-    # Warm ETF daily histories for YTD cards first so the takeaway can reuse disk/memory cache.
-    overview = get_market_overview()
-    _render_market_net_takeaway()
-    _render_index_cards(overview)
-
-    if "Source" in overview.columns:
-        sources = ", ".join(sorted(overview["Source"].unique()))
-        st.caption(f"Index source: {sources}")
-    elif overview.attrs.get("source"):
-        st.caption(f"Index source: {overview.attrs['source']}")
-
-    with st.expander("Top Market Movers", expanded=False):
-        _render_movers_panel()
-
-    selected_index_symbol = st.session_state.get("home_selected_index_symbol")
-    if not selected_index_symbol:
-        st.info(
-            "Open SPY / QQQ / DIA for technical + options synthesis, or Open VIX for the fear/volatility thermometer."
-        )
-        return
-
-    st.divider()
-    if _is_vix_selection(selected_index_symbol):
-        _render_vix_detail()
-    else:
-        _render_selected_index_detail(selected_index_symbol)
 
 
 def _render_symbol_dashboard() -> None:
@@ -113,13 +78,410 @@ def _render_symbol_dashboard() -> None:
     render_panel(f"Selected Symbol — {ticker}", lambda: _render_symbol_panel(ticker, quote))
 
 
+def render(submenu: str | None = None) -> None:
+    """Backward-compatible router for older callers."""
+    selected = submenu or st.session_state.get("main_section") or "Market Snapshot"
+    if selected == "Symbol Dashboard":
+        render_symbol_dashboard()
+    elif selected in {"Live Snapshot", "Market Lean playbook"}:
+        render_market_snapshot(selected)
+    else:
+        render_market_snapshot("Live Snapshot")
+
+
+def _render_market_snapshot() -> None:
+    """Market-only page: index ETFs, movers, and focused ETF analysis — no stock symbol panel."""
+    st.markdown("#### Market Snapshot")
+    st.caption(f"Broad market view — source: {get_market_data_status()}")
+
+    # Warm ETF daily histories for YTD cards first so the takeaway can reuse disk/memory cache.
+    overview = get_market_overview()
+    _render_market_net_takeaway()
+    _render_index_cards(overview)
+    _render_macro_risk_cards()
+
+    if "Source" in overview.columns:
+        sources = ", ".join(sorted(overview["Source"].unique()))
+        st.caption(f"Index source: {sources}")
+    elif overview.attrs.get("source"):
+        st.caption(f"Index source: {overview.attrs['source']}")
+
+    selected_panel = st.session_state.get("home_selected_market_panel")
+    selected_index_symbol = st.session_state.get("home_selected_index_symbol")
+    if not selected_panel and not selected_index_symbol:
+        st.info(
+            "Open SPY / QQQ / DIA for technical + options synthesis, Open VIX for the fear thermometer, "
+            "Open Rates / Labor / Credit for discount-rate, soft-landing, and systemic credit-stress reads."
+        )
+    else:
+        st.divider()
+        if selected_panel == "cost_of_money":
+            _render_cost_of_money_detail()
+        elif selected_panel == "labor_market":
+            _render_labor_market_detail()
+        elif selected_panel == "credit_stress":
+            _render_credit_stress_detail()
+        elif _is_vix_selection(selected_index_symbol):
+            _render_vix_detail()
+        else:
+            _render_selected_index_detail(selected_index_symbol)
+
+    # Keep movers at the very bottom so Open Rates / Labor / Credit / VIX / ETF detail stays above.
+    with st.expander("Top Market Movers", expanded=False):
+        _render_movers_panel()
+
+
+_MARKET_LEAN_REGIMES = [
+    {
+        "Market Lean": "Strong Risk-on",
+        "Indicative cash": "10–20%",
+        "Strategy": "Actively look for opportunities",
+        "color": "green",
+    },
+    {
+        "Market Lean": "Moderate Risk-on",
+        "Indicative cash": "20–35%",
+        "Strategy": "Increase exposure selectively",
+        "color": "green",
+    },
+    {
+        "Market Lean": "Neutral",
+        "Indicative cash": "35–50%",
+        "Strategy": "Trade selectively",
+        "color": "yellow",
+    },
+    {
+        "Market Lean": "Defensive / Risk-off",
+        "Indicative cash": "50–75%",
+        "Strategy": "Prioritize capital preservation",
+        "color": "red",
+    },
+    {
+        "Market Lean": "Extreme Risk-off",
+        "Indicative cash": "75–100%",
+        "Strategy": "Wait for stabilization signals",
+        "color": "red",
+    },
+]
+
+
+def _map_takeaway_to_lean_regime(takeaway: dict | None) -> dict:
+    """Map the live Net market takeaway into one of the five playbook regimes."""
+    if not takeaway:
+        return {
+            "regime": None,
+            "reason": "Build the Live Snapshot takeaway first to map today’s lean into a cash / strategy regime.",
+        }
+
+    headline = str(takeaway.get("headline") or "").lower()
+    composite = float(takeaway.get("composite") or 0.0)
+    vix = takeaway.get("vix") or {}
+    vix_regime = str(vix.get("regime") or "").lower()
+    credit = takeaway.get("credit_stress") or {}
+    credit_score = float(credit.get("score") or 0.0)
+    credit_regime = str(credit.get("regime") or "").lower()
+
+    extreme = (
+        composite <= -0.85
+        or "extreme" in vix_regime
+        or "severe" in credit_regime
+        or credit_score <= -0.7
+    )
+    if extreme or "extreme risk-off" in headline:
+        regime = "Extreme Risk-off"
+        reason = (
+            f"Composite {composite:+.2f} and/or extreme fear / severe credit stress point to capital preservation first."
+        )
+    elif (
+        "defensive" in headline
+        or "risk-off" in headline
+        or composite <= -0.25
+        or "high fear" in vix_regime
+    ):
+        regime = "Defensive / Risk-off"
+        reason = (
+            f"Headline “{takeaway.get('headline')}” with composite {composite:+.2f} favors defense over new index risk."
+        )
+    elif "sideways" in headline or "no clear edge" in headline or abs(composite) < 0.25:
+        regime = "Neutral"
+        reason = (
+            f"No clean directional edge (composite {composite:+.2f}) — keep dry powder and trade selectively."
+        )
+    elif "mildly constructive" in headline or 0.25 <= composite < 0.7:
+        regime = "Moderate Risk-on"
+        reason = (
+            f"Mildly constructive lean (composite {composite:+.2f}) — add exposure selectively, not all-in."
+        )
+    else:
+        regime = "Strong Risk-on"
+        reason = (
+            f"Constructive / risk-on backdrop (composite {composite:+.2f}) — look for active opportunities with risk controls."
+        )
+
+    row = next((item for item in _MARKET_LEAN_REGIMES if item["Market Lean"] == regime), None)
+    return {
+        "regime": regime,
+        "reason": reason,
+        "cash": None if row is None else row["Indicative cash"],
+        "strategy": None if row is None else row["Strategy"],
+        "color": "yellow" if row is None else row["color"],
+        "headline": takeaway.get("headline"),
+        "composite": composite,
+    }
+
+
+def _render_market_lean_playbook() -> None:
+    """Educational submenu: how to translate Market Lean into tactical cash / risk posture."""
+    st.markdown("#### Market Lean playbook")
+    st.caption(
+        "How to use the Net market takeaway inside a tactical trading decision framework. "
+        "Illustrative only — not backtested, and not financial advice."
+    )
+
+    takeaway = st.session_state.get("home_market_net_takeaway")
+    mapped = _map_takeaway_to_lean_regime(takeaway if isinstance(takeaway, dict) else None)
+    color = _DIRECTION_COLORS.get(str(mapped.get("color") or "yellow"), "#c9a227")
+
+    st.markdown("##### 1. Today’s lean → suggested posture")
+    if mapped.get("regime"):
+        st.markdown(
+            f"""
+            <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                        padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
+                <div style="font-size:18px;font-weight:700;color:{color};">{mapped.get("regime")}</div>
+                <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
+                    Live headline: <strong>{mapped.get("headline") or "—"}</strong>
+                    · Composite <strong>{float(mapped.get("composite") or 0):+.2f}</strong><br/>
+                    Indicative cash: <strong>{mapped.get("cash") or "—"}</strong><br/>
+                    Strategy: <strong>{mapped.get("strategy") or "—"}</strong>
+                </div>
+                <div style="margin-top:8px;font-size:13px;color:#5a6a7a;">{mapped.get("reason") or ""}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info(str(mapped.get("reason") or "Build the Live Snapshot takeaway first."))
+
+    st.markdown("##### 2. How would I use Market Lean in a trading strategy?")
+    st.markdown(
+        """
+I would fold **five market regimes** into the decision system.
+The **Net market takeaway** (ETFs + VIX + Rates + Labor + Credit) places you in one of these regimes;
+then use the cash band and risk posture as a **tactical framework**, not as an automatic trade order.
+"""
+    )
+
+    regime_df = pd.DataFrame(
+        [
+            {
+                "Market Lean": row["Market Lean"],
+                "Indicative cash": row["Indicative cash"],
+                "Strategy": row["Strategy"],
+            }
+            for row in _MARKET_LEAN_REGIMES
+        ]
+    )
+    active = mapped.get("regime")
+    tones = []
+    for row in _MARKET_LEAN_REGIMES:
+        if active and row["Market Lean"] == active:
+            if row["color"] == "green":
+                tones.append("Supportive")
+            elif row["color"] == "red":
+                tones.append("Defensive")
+            else:
+                tones.append("Mixed")
+        else:
+            tones.append(
+                "Mixed" if row["color"] == "yellow" else ("Supportive" if row["color"] == "green" else "Defensive")
+            )
+
+    # Soft-highlight the active regime row via Signal-like styling on Market Lean.
+    display = regime_df.copy()
+    display.insert(0, "Now", ["← now" if row["Market Lean"] == active else "" for row in _MARKET_LEAN_REGIMES])
+
+    def _style_now(series: pd.Series) -> list[str]:
+        styles = []
+        for idx, value in enumerate(series):
+            if value:
+                tone = tones[idx]
+                if tone == "Supportive":
+                    styles.append("background-color: #e7f6ee; color: #1a7f4e; font-weight: 700")
+                elif tone == "Defensive":
+                    styles.append("background-color: #fdecea; color: #c0392b; font-weight: 700")
+                else:
+                    styles.append("background-color: #fff7e0; color: #a67c00; font-weight: 700")
+            else:
+                styles.append("")
+        return styles
+
+    def _style_lean(series: pd.Series) -> list[str]:
+        styles = []
+        for idx, _name in enumerate(series):
+            tone = tones[idx]
+            active_row = bool(display.iloc[idx]["Now"])
+            if not active_row:
+                styles.append("")
+                continue
+            if tone == "Supportive":
+                styles.append("background-color: #e7f6ee; color: #1a7f4e; font-weight: 700")
+            elif tone == "Defensive":
+                styles.append("background-color: #fdecea; color: #c0392b; font-weight: 700")
+            else:
+                styles.append("background-color: #fff7e0; color: #a67c00; font-weight: 700")
+        return styles
+
+    styled = display.style.apply(_style_now, subset=["Now"], axis=0).apply(
+        _style_lean, subset=["Market Lean"], axis=0
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
+    st.markdown("##### 3. How to apply it in practice")
+    st.markdown(
+        """
+1. Build the **Live Snapshot → Net market takeaway**.
+2. Read the lean (constructive / mildly constructive / sideways / cautious / defensive).
+3. Locate that regime in this table and anchor an **indicative cash band** — not a single exact number.
+4. Inside that band, let **symbol work** (technical, options, fundamental) decide *what* to trade.
+5. If Credit or VIX move into severe stress, prefer the more defensive regime even if the tape still “looks” tradeable.
+"""
+    )
+
+    st.caption(
+        "These percentages are an illustrative proposal for a tactical trading mandate, "
+        "not a strategy validated by backtesting. StockInsightPro is not a financial advisor."
+    )
+
+
+def _signal_from_score(score: float) -> tuple[str, str, str]:
+    """Return (tone label, traffic-light emoji, hex color) for a signed score."""
+    if score >= 0.25:
+        return "Supportive", "🟢", "#1a7f4e"
+    if score <= -0.25:
+        return "Defensive", "🔴", "#c0392b"
+    return "Mixed", "🟡", "#c9a227"
+
+
+def _market_takeaway_indicator_rows(takeaway: dict) -> list[dict]:
+    """Compact table of what each composite input is saying right now."""
+    etfs = takeaway.get("etfs") or []
+    etf_bits = []
+    for report in etfs:
+        ticker = str(report.get("ticker") or "").upper()
+        direction = str(report.get("direction") or "—")
+        if ticker:
+            etf_bits.append(f"{ticker}: {direction}")
+    etf_read = ", ".join(etf_bits) if etf_bits else "Unavailable"
+
+    vix = takeaway.get("vix") or {}
+    vix_level = vix.get("level")
+    vix_read = str(vix.get("regime") or "Unavailable")
+    if vix_level is not None:
+        proxy = "" if vix.get("is_spot_vix") else " (proxy)"
+        vix_read = f"{vix_read}{proxy} @ {float(vix_level):.1f}"
+
+    cost = takeaway.get("cost_of_money") or {}
+    t10 = (cost.get("treasury_10y") or {}).get("value")
+    rates_read = str(cost.get("regime") or "Unavailable")
+    if t10 is not None:
+        rates_read = f"{rates_read} (10Y {float(t10):.2f}%)"
+
+    labor = cost.get("labor") or {}
+    labor_read = str(labor.get("regime") or "Unavailable")
+    scenario = labor.get("scenario")
+    if scenario and scenario != "Unavailable":
+        labor_read = f"{labor_read} · {scenario}"
+    nfp = (labor.get("nonfarm_payroll") or {}).get("change_k")
+    if nfp is not None:
+        labor_read = f"{labor_read} · NFP {float(nfp):+,.0f}k"
+
+    credit = takeaway.get("credit_stress") or {}
+    credit_read = str(credit.get("regime") or "Unavailable")
+    hy_bp = (credit.get("high_yield_oas") or {}).get("value_bp")
+    if hy_bp is not None:
+        credit_read = f"{credit_read} (HY OAS {float(hy_bp):.0f} bp)"
+    band = credit.get("band")
+    if band and band != "Unavailable":
+        credit_read = f"{credit_read} · {band}"
+
+    lean = str(takeaway.get("headline") or "Market lean unavailable")
+
+    def _row(indicator: str, weight: str, score: float, what: str) -> dict:
+        tone, light, color = _signal_from_score(float(score or 0.0))
+        return {
+            "Indicator": indicator,
+            "Weight": weight,
+            "Score": f"{float(score or 0.0):+.2f}",
+            "Signal": f"{light} {tone}",
+            "What it says": what,
+            "_tone": tone,
+            "_color": color,
+            "_score": float(score or 0.0),
+        }
+
+    return [
+        _row("Index ETFs (SPY·QQQ·DIA)", "50%", float(takeaway.get("etf_avg", 0) or 0.0), etf_read),
+        _row("VIX / fear", "15%", float(takeaway.get("vix_score", 0) or 0.0), vix_read),
+        _row("Cost of money / Rates", "15%", float(takeaway.get("rates_score", 0) or 0.0), rates_read),
+        _row("Labor market", "8%", float(takeaway.get("labor_score", 0) or 0.0), labor_read),
+        _row("Credit stress (HY OAS)", "12%", float(takeaway.get("credit_score", 0) or 0.0), credit_read),
+        _row("Net market lean", "100%", float(takeaway.get("composite", 0) or 0.0), lean),
+    ]
+
+
+def _render_indicator_summary_table(rows: list[dict]) -> None:
+    """Traffic-light summary via pandas Styler (Streamlit-safe; avoids raw HTML escape)."""
+    if not rows:
+        return
+
+    display = pd.DataFrame(
+        [
+            {
+                "Indicator": row.get("Indicator"),
+                "Weight": row.get("Weight"),
+                "Score": row.get("Score"),
+                "Signal": row.get("Signal"),
+                "What it says": row.get("What it says"),
+            }
+            for row in rows
+        ]
+    )
+    tones = [str(row.get("_tone") or "Mixed") for row in rows]
+    tone_styles = {
+        "Supportive": "background-color: #e7f6ee; color: #1a7f4e; font-weight: 700",
+        "Defensive": "background-color: #fdecea; color: #c0392b; font-weight: 700",
+        "Mixed": "background-color: #fff7e0; color: #a67c00; font-weight: 700",
+    }
+
+    def _style_signal(_series: pd.Series) -> list[str]:
+        return [tone_styles.get(tone, tone_styles["Mixed"]) for tone in tones]
+
+    def _style_score(_series: pd.Series) -> list[str]:
+        styles = []
+        for tone in tones:
+            if tone == "Supportive":
+                styles.append("color: #1a7f4e; font-weight: 600")
+            elif tone == "Defensive":
+                styles.append("color: #c0392b; font-weight: 600")
+            else:
+                styles.append("color: #a67c00; font-weight: 600")
+        return styles
+
+    styled = display.style.apply(_style_signal, subset=["Signal"], axis=0).apply(
+        _style_score, subset=["Score"], axis=0
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+    st.caption("Traffic light: 🟢 Supportive · 🟡 Mixed · 🔴 Defensive (from each indicator’s signed score).")
+
+
 def _render_market_net_takeaway() -> None:
     """One-screen market lean from SPY/QQQ/DIA tech+options plus VIX, before opening any card."""
     cache_key = "home_market_net_takeaway"
     st.markdown("##### Net market takeaway")
     st.caption(
-        "Synthesizes technical + near-term options leans for SPY, QQQ, and DIA together with the VIX fear read — "
-        "so you can see the market message before opening any ETF."
+        "Synthesizes SPY·QQQ·DIA technical + options leans with VIX, cost of money, labor, and High Yield OAS credit — "
+        "so you can see the market message before opening any card."
     )
 
     col_load, col_refresh = st.columns([2, 1])
@@ -152,7 +514,9 @@ def _render_market_net_takeaway() -> None:
                 def _progress(message: str) -> None:
                     status.caption(message)
 
-                status.caption("Building full market takeaway (technical + options + VIX)...")
+                status.caption(
+                    "Building full market takeaway (technical + options + VIX + rates + labor + credit)..."
+                )
                 takeaway = build_market_net_takeaway(progress_callback=_progress)
                 st.session_state[cache_key] = takeaway
                 # Seed ETF detail caches so Open SPY/QQQ/DIA reuse the same full synthesis.
@@ -178,13 +542,25 @@ def _render_market_net_takeaway() -> None:
                 </div>
                 <div style="margin-top:10px;font-size:12px;color:#6b7c93;">
                     Composite {float(takeaway.get("composite", 0)):+.2f}
-                    · ETF avg {float(takeaway.get("etf_avg", 0)):+.2f}
-                    · VIX contrib {float(takeaway.get("vix_score", 0)):+.2f}
+                    · ETF 50% {float(takeaway.get("etf_avg", 0)):+.2f}
+                    · VIX 15% {float(takeaway.get("vix_score", 0)):+.2f}
+                    · Rates 15% {float(takeaway.get("rates_score", 0)):+.2f}
+                    · Labor 8% {float(takeaway.get("labor_score", 0)):+.2f}
+                    · Credit 12% {float(takeaway.get("credit_score", 0)):+.2f}
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+        summary_rows = _market_takeaway_indicator_rows(takeaway)
+        if summary_rows:
+            st.markdown("###### Indicator summary")
+            _render_indicator_summary_table(summary_rows)
+            st.caption(
+                "Weights sum to 100%. Open Rates / Labor / Credit below for the full macro panels; "
+                "open SPY·QQQ·DIA / VIX cards for tape detail."
+            )
 
         etfs = takeaway.get("etfs") or []
         if etfs:
@@ -218,7 +594,485 @@ def _render_market_net_takeaway() -> None:
                         f"(level {vix.get('level', '—')} would be {hint} only if it were spot VIX)."
                     )
     else:
-        st.info("Click **Build market takeaway** for the SPY·QQQ·DIA·VIX net read before opening any card.")
+        st.info(
+            "Click **Build market takeaway** for the SPY·QQQ·DIA·VIX·rates·labor·credit net read before opening any card."
+        )
+
+
+def _ensure_cost_of_money_cache() -> dict:
+    """Shared live rates+labor snapshot for the Rates and Labor cards."""
+    cache_key = "home_cost_of_money_read"
+    if cache_key not in st.session_state:
+        try:
+            with st.spinner("Loading rates & labor snapshot..."):
+                st.session_state[cache_key] = get_cost_of_money_read()
+        except Exception as exc:  # noqa: BLE001
+            st.session_state[cache_key] = {
+                "available": False,
+                "headline": "Cost of money: unavailable",
+                "regime": "Unavailable",
+                "regime_color": "yellow",
+                "score": 0.0,
+                "treasury_10y": {},
+                "labor": {
+                    "available": False,
+                    "headline": "Labor market: unavailable",
+                    "regime": "Unavailable",
+                    "regime_color": "yellow",
+                    "score": 0.0,
+                    "scenario": "Unavailable",
+                    "nonfarm_payroll": {},
+                    "unemployment": {},
+                    "interpretation": str(exc),
+                    "note": str(exc),
+                },
+                "interpretation": str(exc),
+                "source": "Unavailable",
+                "note": str(exc),
+            }
+    return st.session_state.get(cache_key) or {}
+
+
+def _ensure_credit_stress_cache() -> dict:
+    """Live High Yield OAS snapshot for the Credit card."""
+    cache_key = "home_credit_stress_read"
+    if cache_key not in st.session_state:
+        try:
+            with st.spinner("Loading High Yield OAS credit snapshot..."):
+                st.session_state[cache_key] = get_credit_stress_read()
+        except Exception as exc:  # noqa: BLE001
+            st.session_state[cache_key] = {
+                "available": False,
+                "headline": "Credit stress: unavailable",
+                "regime": "Unavailable",
+                "regime_color": "yellow",
+                "score": 0.0,
+                "band": "Unavailable",
+                "high_yield_oas": {},
+                "interpretation": str(exc),
+                "source": "Unavailable",
+                "note": str(exc),
+                "band_table": [],
+            }
+    return st.session_state.get(cache_key) or {}
+
+
+def _render_macro_risk_cards() -> None:
+    """Rates, Labor, and Credit cards under ETF / VIX — each with its own Open button."""
+    st.caption(
+        "Rates = discount-rate backdrop. Labor = soft-landing paradox. "
+        "Credit = High Yield OAS systemic credit-stress check."
+    )
+    cost = _ensure_cost_of_money_cache()
+    credit = _ensure_credit_stress_cache()
+    rates_col, labor_col, credit_col = st.columns(3)
+    with rates_col:
+        _render_cost_of_money_card(cost)
+    with labor_col:
+        _render_labor_market_card(cost)
+    with credit_col:
+        _render_credit_stress_card(credit)
+
+
+def _render_cost_of_money_card(cost: dict) -> None:
+    """Rates card with Open / Refresh."""
+    cache_key = "home_cost_of_money_read"
+    t10 = cost.get("treasury_10y") or {}
+    selected = st.session_state.get("home_selected_market_panel") == "cost_of_money"
+
+    left, right = st.columns([3, 1])
+    with left:
+        value_txt = "—" if t10.get("value") is None else f"{float(t10['value']):.3f}%"
+        bp = t10.get("change_bp")
+        delta_txt = None if bp is None else f"{float(bp):+.2f} bp"
+        # Rising yields = tighter financial conditions → inverse coloring.
+        delta_value = None if bp is None else -float(bp)
+        render_metric_card(
+            "Cost of money · Rates",
+            value_txt,
+            delta=None if delta_txt is None else f"10Y {delta_txt}",
+            delta_value=delta_value,
+            secondary_delta=str(cost.get("regime") or "—"),
+            secondary_delta_value=float(cost.get("score") or 0.0),
+            clickable=True,
+        )
+        st.caption(
+            f"{cost.get('headline', 'Cost of money')} · score {float(cost.get('score', 0)):+.2f}. "
+            "Open Rates for Treasuries, CPI, Brent, and transmission channels."
+        )
+    with right:
+        if st.button(
+            "Open Rates",
+            key="home_open_cost_of_money",
+            use_container_width=True,
+            type="primary" if selected else "secondary",
+        ):
+            st.session_state.home_selected_market_panel = "cost_of_money"
+            st.session_state.pop("home_selected_index_symbol", None)
+            st.rerun()
+        if st.button(
+            "Refresh Rates",
+            key="home_refresh_cost_of_money",
+            use_container_width=True,
+        ):
+            st.session_state.pop(cache_key, None)
+            st.rerun()
+
+
+def _render_labor_market_card(cost: dict) -> None:
+    """Labor card with Open / Refresh."""
+    cache_key = "home_cost_of_money_read"
+    labor = cost.get("labor") or {}
+    payroll = labor.get("nonfarm_payroll") or {}
+    selected = st.session_state.get("home_selected_market_panel") == "labor_market"
+
+    left, right = st.columns([3, 1])
+    with left:
+        change_k = payroll.get("change_k")
+        value_txt = "—" if change_k is None else f"{float(change_k):+,.0f}k"
+        u_rate = (labor.get("unemployment") or {}).get("value")
+        secondary = str(labor.get("regime") or "—")
+        # Soft-landing score already signed: higher is better for the paradox lane.
+        render_metric_card(
+            "Labor market · Soft landing",
+            value_txt,
+            delta=None if u_rate is None else f"U-rate {float(u_rate):.2f}%",
+            delta_value=None if labor.get("score") is None else float(labor.get("score") or 0.0),
+            secondary_delta=secondary,
+            secondary_delta_value=float(labor.get("score") or 0.0),
+            clickable=True,
+        )
+        st.caption(
+            f"{labor.get('headline', 'Labor market')} · score {float(labor.get('score', 0)):+.2f} · "
+            f"{labor.get('scenario', '—')}. Open Labor for the too-hot / too-cold paradox."
+        )
+    with right:
+        if st.button(
+            "Open Labor",
+            key="home_open_labor_market",
+            use_container_width=True,
+            type="primary" if selected else "secondary",
+        ):
+            st.session_state.home_selected_market_panel = "labor_market"
+            st.session_state.pop("home_selected_index_symbol", None)
+            st.rerun()
+        if st.button(
+            "Refresh Labor",
+            key="home_refresh_labor_market",
+            use_container_width=True,
+        ):
+            st.session_state.pop(cache_key, None)
+            st.rerun()
+
+
+def _render_credit_stress_card(credit: dict) -> None:
+    """Credit / High Yield OAS card with Open / Refresh."""
+    cache_key = "home_credit_stress_read"
+    hy = credit.get("high_yield_oas") or {}
+    selected = st.session_state.get("home_selected_market_panel") == "credit_stress"
+
+    left, right = st.columns([3, 1])
+    with left:
+        value_bp = hy.get("value_bp")
+        value_txt = "—" if value_bp is None else f"{float(value_bp):.0f} bp"
+        change_5d = hy.get("change_bp_5d")
+        # Wider spreads = worse for systemic risk → inverse coloring on the move.
+        delta_value = None if change_5d is None else -float(change_5d)
+        render_metric_card(
+            "Credit stress · HY OAS",
+            value_txt,
+            delta=None if change_5d is None else f"~5d {float(change_5d):+.0f} bp",
+            delta_value=delta_value,
+            secondary_delta=str(credit.get("regime") or "—"),
+            secondary_delta_value=float(credit.get("score") or 0.0),
+            clickable=True,
+        )
+        st.caption(
+            f"{credit.get('headline', 'Credit stress')} · score {float(credit.get('score', 0)):+.2f} · "
+            f"{credit.get('band', '—')}. Open Credit for systemic crisis context."
+        )
+    with right:
+        if st.button(
+            "Open Credit",
+            key="home_open_credit_stress",
+            use_container_width=True,
+            type="primary" if selected else "secondary",
+        ):
+            st.session_state.home_selected_market_panel = "credit_stress"
+            st.session_state.pop("home_selected_index_symbol", None)
+            st.rerun()
+        if st.button(
+            "Refresh Credit",
+            key="home_refresh_credit_stress",
+            use_container_width=True,
+        ):
+            st.session_state.pop(cache_key, None)
+            st.rerun()
+
+
+def _render_cost_of_money_detail() -> None:
+    """Expanded cost-of-money panel (same interaction pattern as Open VIX)."""
+    cost = _ensure_cost_of_money_cache()
+
+    color = _DIRECTION_COLORS.get(str(cost.get("regime_color", "yellow")), "#c9a227")
+    t10 = cost.get("treasury_10y") or {}
+    t2 = cost.get("treasury_2y") or {}
+    cpi = cost.get("cpi_yoy") or {}
+    brent = cost.get("brent") or {}
+    curve = cost.get("curve_10y_2y") or {}
+    fed = cost.get("fed_funds") or {}
+    wacc = cost.get("illustrative_wacc") or {}
+
+    st.markdown("##### Cost of money — systemic discount-rate risk")
+    st.caption(
+        f"Sources: {cost.get('source', 'Unavailable')}. {cost.get('note', '')}"
+    )
+
+    # Cost-of-money deltas use inverse colors: higher rates / inflation / oil → red ↑ (tighter).
+    # Do not put labels like "Prior …" or "10Y + ERP" in delta — Streamlit parses them as signed moves.
+    cpi_delta = None
+    cpi_help = "YoY inflation proxy"
+    if cpi.get("value") is not None and cpi.get("prior") is not None:
+        cpi_delta = f"{float(cpi['value']) - float(cpi['prior']):+.2f} pp"
+        cpi_help = f"Prior YoY {float(cpi['prior']):.2f}%"
+    wacc_help = "Illustrative market discount rate (not a company WACC)"
+    if wacc.get("risk_free") is not None:
+        wacc_help = (
+            f"10Y {float(wacc['risk_free']):.2f}% + ERP "
+            f"{float(wacc.get('erp_pct', 5)):.1f}% — illustrative, not a company WACC"
+        )
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    with c1:
+        st.metric(
+            "Treasury 10Y",
+            "—" if t10.get("value") is None else f"{float(t10['value']):.3f}%",
+            None if t10.get("change_bp") is None else f"{float(t10['change_bp']):+.2f} bp",
+            delta_color="inverse",
+            help="Rising yields tighten discount rates (shown red).",
+        )
+    with c2:
+        st.metric(
+            "Treasury 2Y",
+            "—" if t2.get("value") is None else f"{float(t2['value']):.3f}%",
+            None if t2.get("change_bp") is None else f"{float(t2['change_bp']):+.2f} bp",
+            delta_color="inverse",
+            help="Front-end policy / rate path proxy.",
+        )
+    with c3:
+        st.metric(
+            str(cpi.get("label") or "CPI YoY (inflation proxy)"),
+            "—" if cpi.get("value") is None else f"{float(cpi['value']):.2f}%",
+            cpi_delta,
+            delta_color="inverse",
+            help=cpi_help,
+        )
+    with c4:
+        st.metric(
+            "Brent",
+            "—" if brent.get("value") is None else f"USD {float(brent['value']):.2f}",
+            None if brent.get("change_pct") is None else f"{float(brent['change_pct']):+.2f}%",
+            delta_color="inverse",
+            help="Oil up = inflation pressure (shown red in this rates panel).",
+        )
+    with c5:
+        st.metric(
+            "Illustrative WACC",
+            "—" if wacc.get("value") is None else f"{float(wacc['value']):.2f}%",
+            None,
+            help=wacc_help,
+        )
+        if wacc.get("risk_free") is not None:
+            st.caption(
+                f"10Y {float(wacc['risk_free']):.2f}% + ERP "
+                f"{float(wacc.get('erp_pct', 5)):.1f}%"
+            )
+    with c6:
+        if st.button("Close Rates detail", key="home_close_cost_of_money"):
+            st.session_state.pop("home_selected_market_panel", None)
+            st.rerun()
+
+    st.markdown(
+        f"""
+        <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                    padding:12px 14px;margin:8px 0 12px 0;background:#ffffff;">
+            <div style="font-size:18px;font-weight:700;color:{color};">{cost.get("headline", "Cost of money")}</div>
+            <div style="margin-top:6px;font-size:12px;color:#6b7c93;">
+                Score {float(cost.get("score", 0)):+.2f}
+                · Curve {curve.get("shape", "—")}
+                {"" if curve.get("spread") is None else f"({float(curve['spread']):+.2f} pp 10Y−2Y)"}
+                · Fed funds {fed.get("value", "—")}{"%" if fed.get("value") is not None else ""}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(str(cost.get("interpretation") or "Cost-of-money interpretation unavailable."))
+
+    st.markdown("###### Rate transmission channels")
+    transmission = cost.get("transmission_table") or []
+    if transmission:
+        st.dataframe(transmission, use_container_width=True, hide_index=True)
+        st.caption(
+            "These channels explain how a higher risk-free rate can compress equity valuations "
+            "even when company fundamentals look fine."
+        )
+
+
+def _render_labor_market_detail() -> None:
+    """Expanded labor soft-landing panel (own Open Labor button)."""
+    cost = _ensure_cost_of_money_cache()
+    labor = cost.get("labor") or {}
+    payroll = labor.get("nonfarm_payroll") or {}
+    jobless = labor.get("unemployment") or {}
+    labor_color = _DIRECTION_COLORS.get(str(labor.get("regime_color", "yellow")), "#c9a227")
+
+    st.markdown("##### Labor market paradox — soft landing vs too hot / too cold")
+    st.caption(str(labor.get("note") or cost.get("note") or ""))
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        change_k = payroll.get("change_k")
+        st.metric(
+            "Nonfarm payrolls MoM",
+            "—" if change_k is None else f"{float(change_k):+,.0f}k",
+            help="Official BLS total nonfarm payroll change (Friday jobs print).",
+        )
+        if payroll.get("prior_change_k") is not None:
+            st.caption(f"Prior MoM {float(payroll['prior_change_k']):+,.0f}k")
+    with c2:
+        u_val = jobless.get("value")
+        u_delta = None
+        if jobless.get("change_pp") is not None:
+            u_delta = f"{float(jobless['change_pp']):+.2f} pp"
+        st.metric(
+            "Unemployment rate",
+            "—" if u_val is None else f"{float(u_val):.2f}%",
+            u_delta,
+            delta_color="inverse",
+            help="Rising unemployment can signal demand risk; falling too fast with hot jobs can keep policy tight.",
+        )
+    with c3:
+        st.metric(
+            "Labor lane",
+            str(labor.get("scenario") or "—"),
+            None if labor.get("score") is None else f"Score {float(labor.get('score', 0)):+.2f}",
+            delta_color="off",
+        )
+    with c4:
+        if st.button("Close Labor detail", key="home_close_labor_market"):
+            st.session_state.pop("home_selected_market_panel", None)
+            st.rerun()
+
+    st.markdown(
+        f"""
+        <div style="border:1px solid #d8dee6;border-left:6px solid {labor_color};border-radius:8px;
+                    padding:12px 14px;margin:8px 0 12px 0;background:#ffffff;">
+            <div style="font-size:18px;font-weight:700;color:{labor_color};">
+                {labor.get("headline", "Labor market")}
+            </div>
+            <div style="margin-top:6px;font-size:12px;color:#6b7c93;">
+                Score {float(labor.get("score", 0)):+.2f}
+                · Scenario {labor.get("scenario", "—")}
+                · Composite weight 8%
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(str(labor.get("interpretation") or "Labor interpretation unavailable."))
+
+    st.markdown("###### Soft-landing paradox")
+    paradox = cost.get("labor_paradox_table") or labor.get("paradox_table") or []
+    if paradox:
+        st.dataframe(paradox, use_container_width=True, hide_index=True)
+    st.caption(
+        "We do not want employment that is extremely strong or extremely weak — "
+        "an orderly cooling that eases inflation without destroying demand is the preferred path."
+    )
+
+
+def _render_credit_stress_detail() -> None:
+    """Expanded High Yield OAS / systemic credit-stress panel."""
+    credit = _ensure_credit_stress_cache()
+    hy = credit.get("high_yield_oas") or {}
+    color = _DIRECTION_COLORS.get(str(credit.get("regime_color", "yellow")), "#c9a227")
+
+    st.markdown("##### Systemic credit stress — High Yield OAS")
+    st.caption(
+        f"Active source: {credit.get('source', 'Unavailable')} · series {credit.get('series_id', 'BAMLH0A0HYM2')}. "
+        "Failover order: GovSpending → GraphiQuestor → FRED API (optional key) → FRED CSV → stale cache. "
+        f"{credit.get('note', '')}"
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        value_bp = hy.get("value_bp")
+        day_chg = hy.get("change_bp")
+        st.metric(
+            "High Yield OAS",
+            "—" if value_bp is None else f"{float(value_bp):.0f} bp",
+            None if day_chg is None else f"{float(day_chg):+.0f} bp",
+            delta_color="inverse",
+            help="ICE BofA US High Yield option-adjusted spread vs Treasuries. Wider = more credit stress.",
+        )
+    with c2:
+        chg5 = hy.get("change_bp_5d")
+        st.metric(
+            "~5-session change",
+            "—" if chg5 is None else f"{float(chg5):+.0f} bp",
+            delta_color="inverse",
+            help="Recent tightening supports risk appetite; sharp widening raises systemic concern.",
+        )
+        bits = []
+        if hy.get("lookback_date"):
+            bits.append(f"Since {hy.get('lookback_date')}")
+        if chg5 is not None and chg5 <= -10:
+            bits.append("tightening = constructive")
+        elif chg5 is not None and chg5 >= 20:
+            bits.append("widening = stress rising")
+        if bits:
+            st.caption(" · ".join(bits))
+    with c3:
+        st.metric(
+            "Guide band",
+            str(credit.get("band") or "—"),
+            None if credit.get("score") is None else f"Score {float(credit.get('score', 0)):+.2f}",
+            delta_color="off",
+        )
+    with c4:
+        if st.button("Close Credit detail", key="home_close_credit_stress"):
+            st.session_state.pop("home_selected_market_panel", None)
+            st.rerun()
+
+    st.markdown(
+        f"""
+        <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
+                    padding:12px 14px;margin:8px 0 12px 0;background:#ffffff;">
+            <div style="font-size:18px;font-weight:700;color:{color};">
+                {credit.get("headline", "Credit stress")}
+            </div>
+            <div style="margin-top:6px;font-size:12px;color:#6b7c93;">
+                Score {float(credit.get("score", 0)):+.2f}
+                · Composite weight 12%
+                · As of {hy.get("date") or "—"}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(str(credit.get("interpretation") or "Credit interpretation unavailable."))
+
+    st.markdown("###### Orientation bands (not universal thresholds)")
+    bands = credit.get("band_table") or []
+    if bands:
+        st.dataframe(bands, use_container_width=True, hide_index=True)
+    st.caption(
+        "A reading near 350 bp with recent tightening is not, by itself, consistent with a severe credit crisis — "
+        "one reason not to liquidate equity exposure indiscriminately when stocks wobble but credit stays orderly."
+    )
 
 
 def _render_index_cards(overview) -> None:
@@ -258,6 +1112,7 @@ def _render_index_cards(overview) -> None:
                 type="primary" if st.session_state.get("home_selected_index_symbol") == symbol else "secondary",
             ):
                 st.session_state.home_selected_index_symbol = symbol
+                st.session_state.pop("home_selected_market_panel", None)
                 st.session_state.pop(f"home_index_analysis_{symbol}", None)
                 st.session_state.pop(f"home_etf_summary_{symbol}", None)
                 st.rerun()

@@ -116,8 +116,10 @@ def _current_symbol_report(ticker: str) -> None:
     """Generate Current Symbol PDF report."""
     st.markdown(f"### Current Symbol Report — {ticker}")
     st.caption(
-        "Executive summary plus Technical, Fundamental, Options Intelligence, and News & Sentiment chapters "
-        "for the selected ticker. Complete also adds Earnings Calendar and Insider Transactions chapters."
+        "Research PDF mirrors every Symbol Dashboard submenu: Technical (price D/W/M, MAs, RSI, MACD, "
+        "S/R, volume, candlesticks), Fundamental (statements, earnings, valuation/growth/profitability/debt), "
+        "Options (chain, OI, P/C, IV, IV Rank, GEX, max pain, AI), and News (headlines, sentiment, "
+        "insiders, risks, catalysts, AI summary). Complete adds hourly chart + deeper tables."
     )
 
     depth_key = "reports_depth_current_symbol"
@@ -183,9 +185,10 @@ def _current_symbol_report(ticker: str) -> None:
 
 def _depth_help() -> str:
     return (
-        f"{DEPTH_LIGHT}: executive summary + scorecards. "
-        f"{DEPTH_MEDIUM}: adds core chapters and charts. "
-        f"{DEPTH_COMPLETE}: fullest chapter set (symbol: + earnings & insider; market: + sector ETFs)."
+        f"{DEPTH_LIGHT}: cover + executive summary + scorecards. "
+        f"{DEPTH_MEDIUM}: all Technical / Fundamental / Options / News submenus. "
+        f"{DEPTH_COMPLETE}: deeper tables, quarterly statements, hourly chart, and "
+        f"(for market reports) all sector ETF chapters."
     )
 
 
@@ -213,8 +216,13 @@ def _render_report_preview(report: dict) -> None:
         st.write(paragraph)
 
     st.markdown("#### Chapters")
-    for title in report.get("chapter_titles") or []:
-        st.markdown(f"- {title}")
+    for chapter in report.get("chapters") or []:
+        title = chapter.get("title") or "Chapter"
+        st.markdown(f"- **{title}**")
+        for section in chapter.get("sections") or []:
+            heading = section.get("heading")
+            if heading:
+                st.caption(f"  • {heading}")
     st.caption(
         f"Depth: **{report.get('depth')}** · Generated: {report.get('generated_at')} · "
         f"Chapters: {len(report.get('chapter_titles') or [])}"

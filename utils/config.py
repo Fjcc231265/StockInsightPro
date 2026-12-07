@@ -62,7 +62,7 @@ def load_streamlit_secrets_if_present() -> None:
     except Exception:
         return
 
-    for key in ("ALPHA_VANTAGE_API_KEY", "APP_PASSWORD"):
+    for key in ("ALPHA_VANTAGE_API_KEY", "APP_PASSWORD", "FRED_API_KEY"):
         if key in os.environ and os.environ.get(key, "").strip():
             continue
         try:
@@ -87,6 +87,15 @@ def get_alpha_vantage_api_key() -> str | None:
     load_runtime_secrets()
     key = os.getenv("ALPHA_VANTAGE_API_KEY", "").strip()
     if not key or key in {"your_key_here", "replace_with_your_alpha_vantage_key"}:
+        return None
+    return key
+
+
+def get_fred_api_key() -> str | None:
+    """Optional FRED API key for official series/observations endpoint."""
+    load_runtime_secrets()
+    key = os.getenv("FRED_API_KEY", "").strip()
+    if not key or key in {"your_key_here", "replace_with_your_fred_api_key"}:
         return None
     return key
 

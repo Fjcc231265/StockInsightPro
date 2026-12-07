@@ -1269,3 +1269,81 @@ def _get_index_history_from_index_data(symbol: str, periods: int = 90) -> pd.Dat
     raise AlphaVantageError(
         f"No usable VIX index history. {' | '.join(errors[:2])}" if errors else "No usable VIX index history."
     )
+
+
+def get_economic_series(
+    function: str,
+    *,
+    interval: str | None = "monthly",
+    maturity: str | None = None,
+    limit: int = 36,
+) -> pd.DataFrame:
+    """Return an Alpha Vantage economic / commodity time series as Date/Value.
+
+    Supports FEDERAL_FUNDS_RATE, TREASURY_YIELD, CPI, INFLATION, BRENT, WTI,
+    UNEMPLOYMENT, NONFARM_PAYROLL, etc. Pass interval=None for feeds that reject it.
+    """
+    params: dict[str, str] = {"function": function}
+    if interval:
+        params["interval"] = interval
+    if maturity:
+        params["maturity"] = maturity
+    data = _request(params)
+    rows = data.get("data")
+    if not isinstance(rows, list) or not rows:
+        raise AlphaVantageError(f"No {function} series returned from Alpha Vantage.")
+
+    frame = pd.DataFrame(rows)
+    if "date" not in frame.columns or "value" not in frame.columns:
+        raise AlphaVantageError(f"{function} response missing date/value columns.")
+
+    out = pd.DataFrame(
+        {
+            "Date": pd.to_datetime(frame["date"], errors="coerce"),
+            "Value": pd.to_numeric(frame["value"], errors="coerce"),
+        }
+    ).dropna()
+    out = out.sort_values("Date").tail(max(int(limit), 2)).reset_index(drop=True)
+    if out.empty:
+        raise AlphaVantageError(f"No usable numeric points for {function}.")
+
+    out.attrs["source"] = f"Alpha Vantage {function}" + (f" ({maturity})" if maturity else "")
+    out.attrs["interval"] = interval or "monthly"
+    out.attrs["unit"] = data.get("unit") or ""
+    out.attrs["name"] = data.get("name") or function
+    return out
+
+
+def get_treasury_yield(maturity: str = "10year", interval: str = "daily", limit: int = 60) -> pd.DataFrame:
+    """US Treasury constant-maturity yield series (percent)."""
+    return get_economic_series(
+        "TREASURY_YIELD",
+        interval=interval,
+        maturity=maturity,
+        limit=limit,
+    )
+
+
+def get_federal_funds_rate(interval: str = "monthly", limit: int = 36) -> pd.DataFrame:
+    """Federal funds effective rate series (percent)."""
+    return get_economic_series("FEDERAL_FUNDS_RATE", interval=interval, limit=limit)
+
+
+def get_cpi_series(interval: str = "monthly", limit: int = 36) -> pd.DataFrame:
+    """US CPI index series from Alpha Vantage."""
+    return get_economic_series("CPI", interval=interval, limit=limit)
+
+
+def get_brent_series(interval: str = "daily", limit: int = 60) -> pd.DataFrame:
+    """Brent crude oil price series."""
+    return get_economic_series("BRENT", interval=interval, limit=limit)
+
+
+def get_unemployment_series(limit: int = 36) -> pd.DataFrame:
+    """US unemployment rate series (percent). AV unemployment endpoint has no interval param."""
+    return get_economic_series("UNEMPLOYMENT", interval=None, limit=limit)
+
+
+def get_nonfarm_payroll_series(limit: int = 36) -> pd.DataFrame:
+    """US total nonfarm payroll employment level (thousands). Official BLS / Friday jobs print."""
+    return get_economic_series("NONFARM_PAYROLL", interval=None, limit=limit)

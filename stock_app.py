@@ -67,7 +67,7 @@ main_section, submenu, detail_submenu = render_sidebar()
 
 # ── Main content router ─────────────────────────────────────────────────────────
 PAGE_REGISTRY = {
-    "Market Snapshot": (home.render_market_snapshot, False),
+    "Market Snapshot": (home.render_market_snapshot, True),
     "Sector Analysis": (market_sector.render, True),
     "Portfolio Watchlist": (portfolio.render, True),
     "Scan Trades": (scan_trades.render, True),

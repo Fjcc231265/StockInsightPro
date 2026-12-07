@@ -207,12 +207,24 @@ def should_use_alpha_vantage(domain: str) -> bool:
 
 def get_api_key_status() -> list[dict[str, str]]:
     """Return read-only API key configuration status."""
+    from utils.config import get_fred_api_key
+
     av_key = get_alpha_vantage_api_key()
+    fred_key = get_fred_api_key()
     return [
         {
             "Provider": "Alpha Vantage (market, fundamentals, news, options)",
             "Status": "Configured" if av_key else "Missing",
             "Variable": "ALPHA_VANTAGE_API_KEY",
+        },
+        {
+            "Provider": "FRED (optional HY OAS / credit stress)",
+            "Status": (
+                "Configured (official API)"
+                if fred_key
+                else "Optional — mirrors used if missing"
+            ),
+            "Variable": "FRED_API_KEY",
         },
         {
             "Provider": "News (future alternate)",

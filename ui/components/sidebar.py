@@ -250,8 +250,6 @@ def render_sidebar() -> Tuple[str, Optional[str], Optional[str]]:
         st.caption("Stock Market Analysis Platform")
         st.divider()
 
-        symbol_container = st.container()
-        st.divider()
         st.markdown("**Navigation**")
 
         st.radio(
@@ -263,6 +261,11 @@ def render_sidebar() -> Tuple[str, Optional[str], Optional[str]]:
         )
         main_section = st.session_state.main_nav_radio
         st.session_state.main_section = main_section
+
+        # Symbol picker only on Symbol Dashboard (not Market Snapshot / Sector Analysis / etc.).
+        if main_section == "Symbol Dashboard":
+            st.divider()
+            _render_symbol_selector(available_tickers)
 
         submenu = None
         detail_submenu = None
@@ -304,9 +307,6 @@ def render_sidebar() -> Tuple[str, Optional[str], Optional[str]]:
             else:
                 st.session_state.detail_submenu = None
 
-        with symbol_container:
-            _render_symbol_selector(available_tickers, main_section)
-
         st.divider()
         st.caption("v0.1 — UI Preview")
         st.caption("Developed by Sequence Consulting")
@@ -315,8 +315,8 @@ def render_sidebar() -> Tuple[str, Optional[str], Optional[str]]:
     return main_section, submenu, detail_submenu
 
 
-def _render_symbol_selector(available_tickers: list[str], main_section: str) -> None:
-    """Render custom ticker input and context-specific suggested symbols."""
+def _render_symbol_selector(available_tickers: list[str]) -> None:
+    """Render Symbol Dashboard ticker input + suggested symbols."""
     st.markdown("**Symbol**")
     st.text_input(
         "Custom symbol",
@@ -331,27 +331,22 @@ def _render_symbol_selector(available_tickers: list[str], main_section: str) -> 
         st.session_state.custom_ticker = custom_symbol
     else:
         st.session_state.custom_ticker = ""
-        if main_section == "Symbol Dashboard":
-            if st.session_state.sidebar_ticker not in available_tickers:
-                st.session_state.sidebar_ticker = (
-                    st.session_state.selected_ticker
-                    if st.session_state.selected_ticker in available_tickers
-                    else available_tickers[0]
-                )
-            st.selectbox(
-                "Suggested symbols",
-                options=available_tickers,
-                key="sidebar_ticker",
-                label_visibility="collapsed",
+        if st.session_state.sidebar_ticker not in available_tickers:
+            st.session_state.sidebar_ticker = (
+                st.session_state.selected_ticker
+                if st.session_state.selected_ticker in available_tickers
+                else available_tickers[0]
             )
-            st.session_state.selected_ticker = st.session_state.sidebar_ticker
-            st.caption("Suggested symbols apply to all **Symbol Dashboard** analysis views.")
-        elif main_section == "Market Snapshot":
-            st.caption("**Market Snapshot** focuses on index ETFs (SPY / QQQ / DIA / VIX).")
+        st.selectbox(
+            "Suggested symbols",
+            options=available_tickers,
+            key="sidebar_ticker",
+            label_visibility="collapsed",
+        )
+        st.session_state.selected_ticker = st.session_state.sidebar_ticker
+        st.caption("Suggested symbols apply to all **Symbol Dashboard** analysis views.")
 
-        st.caption(f"Active: **{st.session_state.selected_ticker}**")
-    if main_section not in {"Symbol Dashboard", "Market Snapshot"} and not custom_symbol:
-        st.caption("Suggested symbols are available under **Symbol Dashboard**.")
+    st.caption(f"Active: **{st.session_state.selected_ticker}**")
 
 
 def _apply_education_nav_pending() -> None:

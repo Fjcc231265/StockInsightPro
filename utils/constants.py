@@ -90,6 +90,10 @@ DETAIL_SUBMENUS = {
 
 # Submenus keyed by main section
 SUBMENUS = {
+    "Market Snapshot": [
+        "Live Snapshot",
+        "Market Lean playbook",
+    ],
     "Sector Analysis": [
         "Sector performance",
         "Sector rotation",
