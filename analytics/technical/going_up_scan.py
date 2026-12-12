@@ -1,4 +1,4 @@
-"""Going Up scan analytics — universe metrics for filter-then-report verification."""
+"""Going Up scan analytics — universe metrics for one-step MA/RSI/price/volume filtering."""
 
 from __future__ import annotations
 

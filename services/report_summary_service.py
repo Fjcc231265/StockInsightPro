@@ -771,6 +771,17 @@ def verify_going_up_symbols(symbols: list[str]) -> tuple[list[dict[str, Any]], l
     return rows, going_up
 
 
+def verify_going_down_symbols(symbols: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run summary reports for symbols and return (rows, going_down_tickers)."""
+    rows, _going_up = verify_going_up_symbols(symbols)
+    going_down = [
+        str(row.get("Ticker"))
+        for row in rows
+        if str(row.get("Direction")) == GOING_DOWN and row.get("Ticker")
+    ]
+    return rows, going_down
+
+
 def overall_direction(score: float) -> tuple[str, str, str]:
     """Four-pillar composite thresholds (shared with Symbol Dashboard / Reports)."""
     return overall_symbol_direction(score)

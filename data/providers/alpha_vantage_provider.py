@@ -7,6 +7,7 @@ objects and raises provider-specific errors to be handled by services.
 from __future__ import annotations
 
 import io
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -67,6 +68,31 @@ SECTOR_ETF_PROXIES = [
 
 _CACHE: dict[tuple[tuple[str, str], ...], tuple[float, Any]] = {}
 _LAST_REQUEST_AT = 0.0
+_REQUEST_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+
+
+def _reserve_request_slot() -> None:
+    """Space live Alpha Vantage calls so parallel scans stay within the request interval."""
+    global _LAST_REQUEST_AT
+    with _REQUEST_LOCK:
+        elapsed = time.time() - _LAST_REQUEST_AT
+        if elapsed < MIN_REQUEST_INTERVAL_SECONDS:
+            time.sleep(MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+        _LAST_REQUEST_AT = time.time()
+
+
+def _cache_get(cache_key: tuple[tuple[str, str], ...], ttl_seconds: int) -> Any | None:
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < ttl_seconds:
+            return cached[1]
+    return None
+
+
+def _cache_set(cache_key: tuple[tuple[str, str], ...], value: Any) -> None:
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (time.time(), value)
 # Bypass IDE/shell HTTP_PROXY values that can return 403 for external API calls.
 _DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -82,7 +108,8 @@ def is_configured() -> bool:
 
 def clear_caches() -> None:
     """Clear in-memory Alpha Vantage response cache."""
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _disk_cache_enabled() -> bool:
@@ -156,30 +183,27 @@ def _request(params: dict[str, str], timeout: int = 20) -> dict[str, Any]:
     request_params = {**params, "apikey": api_key}
     cache_key = tuple(sorted(request_params.items()))
     ttl_seconds = _ttl_for_params(request_params)
-    cached = _CACHE.get(cache_key)
-    if cached and time.time() - cached[0] < ttl_seconds:
-        return cached[1]
+    cached = _cache_get(cache_key, ttl_seconds)
+    if cached is not None:
+        return cached
 
     if _disk_cache_enabled():
         disk_cached = disk_cache.get_json(DISK_CACHE_NAMESPACE, request_params, ttl_seconds)
         if disk_cached is not None:
-            _CACHE[cache_key] = (time.time(), disk_cached)
+            _cache_set(cache_key, disk_cached)
             return disk_cached
 
-    elapsed = time.time() - _LAST_REQUEST_AT
-    if elapsed < MIN_REQUEST_INTERVAL_SECONDS:
-        time.sleep(MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+    _reserve_request_slot()
 
     url = f"{BASE_URL}?{urllib.parse.urlencode(request_params)}"
     try:
         payload = _read_url_payload(url, timeout=timeout)
-        _LAST_REQUEST_AT = time.time()
     except AlphaVantageError as exc:
         if _disk_cache_enabled():
             stale_cached = disk_cache.get_json_stale(DISK_CACHE_NAMESPACE, request_params)
             if stale_cached is not None:
                 stale_cached.setdefault("_cache_warning", str(exc))
-                _CACHE[cache_key] = (time.time(), stale_cached)
+                _cache_set(cache_key, stale_cached)
                 return stale_cached
         raise
     except Exception as exc:  # noqa: BLE001 - provider boundary converts all failures
@@ -187,7 +211,7 @@ def _request(params: dict[str, str], timeout: int = 20) -> dict[str, Any]:
             stale_cached = disk_cache.get_json_stale(DISK_CACHE_NAMESPACE, request_params)
             if stale_cached is not None:
                 stale_cached.setdefault("_cache_warning", _format_request_error(exc))
-                _CACHE[cache_key] = (time.time(), stale_cached)
+                _cache_set(cache_key, stale_cached)
                 return stale_cached
         raise AlphaVantageError(_format_request_error(exc)) from exc
 
@@ -201,7 +225,7 @@ def _request(params: dict[str, str], timeout: int = 20) -> dict[str, Any]:
     if "Note" in data or "Information" in data:
         raise AlphaVantageError(data.get("Note") or data.get("Information"))
 
-    _CACHE[cache_key] = (time.time(), data)
+    _cache_set(cache_key, data)
     if _disk_cache_enabled():
         disk_cache.set_json(DISK_CACHE_NAMESPACE, request_params, data, ttl_seconds)
     return data
@@ -218,32 +242,29 @@ def _request_csv(params: dict[str, str]) -> pd.DataFrame:
     request_params = {**params, "apikey": api_key}
     cache_key = tuple(sorted(request_params.items()))
     ttl_seconds = _ttl_for_params(request_params)
-    cached = _CACHE.get(cache_key)
-    if cached and time.time() - cached[0] < ttl_seconds:
-        return cached[1].copy()
+    cached = _cache_get(cache_key, ttl_seconds)
+    if cached is not None:
+        return cached.copy()
 
     if _disk_cache_enabled():
         disk_cached = disk_cache.get_text(DISK_CACHE_NAMESPACE, request_params, ttl_seconds)
         if disk_cached is not None:
             frame = pd.read_csv(io.StringIO(disk_cached))
-            _CACHE[cache_key] = (time.time(), frame.copy())
+            _cache_set(cache_key, frame.copy())
             return frame
 
-    elapsed = time.time() - _LAST_REQUEST_AT
-    if elapsed < MIN_REQUEST_INTERVAL_SECONDS:
-        time.sleep(MIN_REQUEST_INTERVAL_SECONDS - elapsed)
+    _reserve_request_slot()
 
     url = f"{BASE_URL}?{urllib.parse.urlencode(request_params)}"
     try:
         payload = _read_url_payload(url, timeout=20)
-        _LAST_REQUEST_AT = time.time()
     except AlphaVantageError as exc:
         if _disk_cache_enabled():
             stale_cached = disk_cache.get_text_stale(DISK_CACHE_NAMESPACE, request_params)
             if stale_cached is not None:
                 frame = pd.read_csv(io.StringIO(stale_cached))
                 frame.attrs["cache_warning"] = str(exc)
-                _CACHE[cache_key] = (time.time(), frame.copy())
+                _cache_set(cache_key, frame.copy())
                 return frame
         raise
     except Exception as exc:  # noqa: BLE001 - provider boundary converts all failures
@@ -252,7 +273,7 @@ def _request_csv(params: dict[str, str]) -> pd.DataFrame:
             if stale_cached is not None:
                 frame = pd.read_csv(io.StringIO(stale_cached))
                 frame.attrs["cache_warning"] = _format_request_error(exc)
-                _CACHE[cache_key] = (time.time(), frame.copy())
+                _cache_set(cache_key, frame.copy())
                 return frame
         raise AlphaVantageError(_format_request_error(exc)) from exc
 
@@ -268,7 +289,7 @@ def _request_csv(params: dict[str, str]) -> pd.DataFrame:
     except Exception as exc:  # noqa: BLE001
         raise AlphaVantageError("Alpha Vantage returned invalid CSV.") from exc
 
-    _CACHE[cache_key] = (time.time(), frame.copy())
+    _cache_set(cache_key, frame.copy())
     if _disk_cache_enabled():
         disk_cache.set_text(DISK_CACHE_NAMESPACE, request_params, payload, ttl_seconds)
     return frame

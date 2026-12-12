@@ -110,6 +110,7 @@ SUBMENUS = {
     ],
     "Scan Trades": [
         "Going Up",
+        "Going Down",
         "Bottom Phising",
         "Breakout scan",
         "Pullback scan",

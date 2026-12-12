@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -13,7 +16,12 @@ from analytics.technical.going_up_scan import GoingUpScanConfig, evaluate_going_
 from analytics.technical.pullback_scan import PullbackScanConfig, evaluate_pullback_setup, score_pullback_refinement
 from data.providers import alpha_vantage_provider
 from services.market_data_service import save_favorite_symbols
-from services.report_summary_service import GOING_UP, verify_going_up_symbols
+from services.report_summary_service import (
+    GOING_DOWN,
+    GOING_UP,
+    verify_going_down_symbols,
+    verify_going_up_symbols,
+)
 from services.universe_service import (
     get_stock_universe_symbols,
     import_stock_universe_csv,
@@ -27,12 +35,32 @@ RSI_SCAN_RESULTS_FILE = Path(__file__).resolve().parents[2] / "data" / "rsi_scan
 PULLBACK_SCAN_RESULTS_FILE = Path(__file__).resolve().parents[2] / "data" / "pullback_scan_results.csv"
 BREAKOUT_SCAN_RESULTS_FILE = Path(__file__).resolve().parents[2] / "data" / "breakout_scan_results.csv"
 GOING_UP_SCAN_RESULTS_FILE = Path(__file__).resolve().parents[2] / "data" / "going_up_scan_results.csv"
+GOING_UP_SCAN_META_FILE = Path(__file__).resolve().parents[2] / "data" / "going_up_scan_results.meta.json"
+GOING_UP_SCAN_WORKERS = 4
+GOING_UP_METRICS_REUSE_HOURS = 18
+GOING_UP_RSI_MAX_OPTIONS = {
+    "RSI < 50": 50.0,
+    "RSI < 45": 45.0,
+    "RSI < 40": 40.0,
+    "RSI < 35": 35.0,
+    "RSI < 30": 30.0,
+    "RSI < 25": 25.0,
+}
+GOING_DOWN_RSI_MIN_OPTIONS = {
+    "RSI > 50": 50.0,
+    "RSI > 55": 55.0,
+    "RSI > 60": 60.0,
+    "RSI > 65": 65.0,
+    "RSI > 70": 70.0,
+    "RSI > 75": 75.0,
+}
 
 
 def render(submenu: str) -> None:
     """Route Scan Trades submenu."""
     handlers = {
         "Going Up": _going_up_scan,
+        "Going Down": _going_down_scan,
         "Bottom Phising": _bottom_phising,
         "Breakout scan": _breakout_scan,
         "Pullback scan": _pullback_scan,
@@ -48,12 +76,12 @@ def render(submenu: str) -> None:
 
 
 def _going_up_scan() -> None:
-    """Filter the symbol universe, then keep only Going Up report opinions in favorites."""
+    """One-step Going Up scan: MA uptrend → RSI/price/volume filters → report verify on shortlist."""
     st.markdown("**Going Up**")
     st.caption(
-        "Load price, volume, RSI, and distance-above-MA metrics for every symbol in the CSV. "
-        "Filter the universe, then verify technical / fundamental / options reports and keep "
-        "only Going Up symbols in favorites."
+        "One run loads live metrics for the uploaded universe, keeps symbols above MA20 and MA40, "
+        "applies RSI / price / volume filters, then verifies full reports only on that shortlist. "
+        "Favorites update only if you check the box below."
     )
 
     if not alpha_vantage_provider.is_configured():
@@ -66,72 +94,343 @@ def _going_up_scan() -> None:
     if not scan_symbols:
         return
 
-    st.markdown("#### Stage 1 — Load universe metrics")
+    st.markdown("#### Scan filters")
     col1, col2, col3 = st.columns(3)
     with col1:
-        rsi_period = st.number_input(
-            "RSI period",
-            min_value=2,
-            max_value=50,
-            value=9,
-            step=1,
-            key="going_up_rsi_period",
+        rsi_max_label = st.selectbox(
+            "RSI max bucket",
+            options=list(GOING_UP_RSI_MAX_OPTIONS.keys()),
+            index=0,
+            key="going_up_rsi_max_bucket",
+            help="Keep symbols whose RSI is strictly below this level.",
         )
+        rsi_max = float(GOING_UP_RSI_MAX_OPTIONS[rsi_max_label])
     with col2:
-        pause_every = st.number_input(
-            "Pause after this many symbols",
-            min_value=25,
-            max_value=1000,
-            value=250,
-            step=25,
-            key="going_up_pause_every",
+        price_min = st.number_input(
+            "Minimum price",
+            min_value=0.0,
+            value=0.0,
+            step=1.0,
+            key="going_up_price_min",
+        )
+        price_max = st.number_input(
+            "Maximum price",
+            min_value=0.0,
+            value=10_000.0,
+            step=1.0,
+            key="going_up_price_max",
         )
     with col3:
-        pause_seconds = st.number_input(
-            "Pause duration in seconds",
+        min_volume = st.number_input(
+            "Minimum latest volume",
             min_value=0,
-            max_value=600,
             value=0,
-            step=5,
-            key="going_up_pause_seconds",
+            step=100_000,
+            key="going_up_min_volume",
+        )
+        update_favorites = st.checkbox(
+            "Also update Favorites",
+            value=False,
+            key="going_up_update_favorites",
+            help="When checked, Favorites are replaced with symbols whose verified report lean is Going Up.",
+        )
+        reuse_metrics = st.checkbox(
+            "Reuse recent metrics cache",
+            value=True,
+            key="going_up_reuse_metrics",
+            help="Skip reloading history when a metrics file from the last 18 hours is available.",
         )
 
-    scan_config = GoingUpScanConfig(rsi_period=int(rsi_period))
-    st.caption(
-        f"Ready to load metrics for **{len(scan_symbols)}** symbols. "
-        "Each symbol uses daily OHLC for price, volume, RSI, % above MA20, and % above MA40."
-    )
+    if price_max < price_min:
+        st.warning("Maximum price must be greater than or equal to minimum price.")
+        return
 
-    if st.button("Load Universe Metrics", type="primary", key="going_up_run_stage1"):
-        with st.spinner(f"Loading metrics for {len(scan_symbols)} symbols..."):
-            results, unavailable = _scan_universe_for_going_up_metrics(
+    with st.expander("Advanced scan settings", expanded=False):
+        adv1, adv2, adv3 = st.columns(3)
+        with adv1:
+            rsi_period = st.number_input(
+                "RSI period",
+                min_value=2,
+                max_value=50,
+                value=9,
+                step=1,
+                key="going_up_rsi_period",
+            )
+        with adv2:
+            pause_every = st.number_input(
+                "Pause after this many symbols",
+                min_value=25,
+                max_value=1000,
+                value=250,
+                step=25,
+                key="going_up_pause_every",
+            )
+        with adv3:
+            pause_seconds = st.number_input(
+                "Pause duration in seconds",
+                min_value=0,
+                max_value=600,
+                value=0,
+                step=5,
+                key="going_up_pause_seconds",
+            )
+
+    scan_config = GoingUpScanConfig(rsi_period=int(rsi_period))
+    cached_metrics = (
+        _load_reusable_going_up_metrics(scan_symbols, rsi_period=int(rsi_period))
+        if reuse_metrics
+        else None
+    )
+    estimate_seconds = _estimate_going_up_scan_seconds(
+        len(scan_symbols),
+        reuse_available=cached_metrics is not None,
+    )
+    st.caption(
+        f"Ready to scan **{len(scan_symbols)}** symbols · uptrend = price above MA20 & MA40 · "
+        f"{rsi_max_label} · price ${price_min:,.2f}–${price_max:,.2f} · min volume {int(min_volume):,}."
+    )
+    if cached_metrics is not None:
+        st.caption(
+            f"Recent metrics cache found ({len(cached_metrics)} symbols). "
+            f"Estimated run time with reuse: about {_format_scan_duration(estimate_seconds)}."
+        )
+    else:
+        st.caption(
+            f"Estimated first-pass time: about {_format_scan_duration(estimate_seconds)} "
+            f"for {len(scan_symbols)} symbols (history load in parallel; sector only on the shortlist)."
+        )
+
+    if st.button("Run Going Up Scan", type="primary", key="going_up_run_scan"):
+        clock = _GoingUpScanClock()
+        run_started = time.perf_counter()
+        if reuse_metrics and cached_metrics is not None:
+            metrics = cached_metrics
+            unavailable = pd.DataFrame()
+            clock.update(
+                done=1,
+                total=1,
+                phase="Reusing recent metrics cache",
+                detail=f"{len(metrics)} symbols loaded from cache",
+                remaining_override=max(8.0, len(metrics) * 0.002),
+            )
+        else:
+            metrics, unavailable = _scan_universe_for_going_up_metrics(
                 scan_symbols,
                 scan_config,
                 pause_every=int(pause_every),
                 pause_seconds=int(pause_seconds),
+                clock=clock,
             )
-            st.session_state.going_up_scan_results = results
-            st.session_state.going_up_scan_unavailable = unavailable
-            st.session_state.pop("going_up_going_up_results", None)
-            if not results.empty:
-                GOING_UP_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                results.to_csv(GOING_UP_SCAN_RESULTS_FILE, index=False)
-            elapsed = results.attrs.get("elapsed_seconds", 0)
-            st.success(
-                f"Loaded metrics for {len(results)} of {len(scan_symbols)} symbols in {elapsed:.1f} seconds."
+        st.session_state.going_up_scan_results = metrics
+        st.session_state.going_up_scan_unavailable = unavailable
+        st.session_state.going_up_scan_rsi_period = int(rsi_period)
+        if not metrics.empty:
+            GOING_UP_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            metrics.to_csv(GOING_UP_SCAN_RESULTS_FILE, index=False)
+            GOING_UP_SCAN_META_FILE.write_text(
+                json.dumps({"rsi_period": int(rsi_period), "saved_at": time.time()}),
+                encoding="utf-8",
             )
-            if not results.empty:
-                st.caption(f"Saved Going Up metrics to `{GOING_UP_SCAN_RESULTS_FILE}`.")
 
-    results = st.session_state.get("going_up_scan_results")
-    unavailable = st.session_state.get("going_up_scan_unavailable", pd.DataFrame())
-    if results is None or results.empty:
-        _render_unavailable_symbols(unavailable)
-        st.info("Load universe metrics to enable filters.")
-        return
+        above_ma = _filter_going_up_above_mas(metrics)
+        filtered = _filter_going_up_metrics(
+            above_ma,
+            rsi_max=rsi_max,
+            price_min=float(price_min),
+            price_max=float(price_max),
+            min_volume=int(min_volume),
+        )
+        filtered = _attach_going_up_sectors(filtered, clock=clock)
+        if not filtered.empty and "Sector" in filtered.columns and not metrics.empty:
+            sector_map = dict(zip(filtered["Ticker"].astype(str), filtered["Sector"].astype(str)))
+            metrics = metrics.copy()
+            if "Sector" not in metrics.columns:
+                metrics["Sector"] = "Unknown"
+            metrics["Sector"] = metrics.apply(
+                lambda row: sector_map.get(str(row.get("Ticker")), row.get("Sector") or "Unknown"),
+                axis=1,
+            )
+            st.session_state.going_up_scan_results = metrics
+            metrics.to_csv(GOING_UP_SCAN_RESULTS_FILE, index=False)
 
-    _render_going_up_results(results)
-    _render_unavailable_symbols(unavailable)
+        verified, going_up = _verify_going_up_shortlist(filtered, clock=clock)
+        merged = _merge_going_up_metrics_and_verification(filtered, verified)
+
+        if update_favorites:
+            st.session_state.watchlist = save_favorite_symbols(going_up)
+
+        elapsed = time.perf_counter() - run_started
+        clock.finish(elapsed)
+        st.session_state.going_up_last_run = {
+            "metrics_count": int(len(metrics)),
+            "above_ma_count": int(len(above_ma)),
+            "filtered_count": int(len(filtered)),
+            "going_up_count": int(len(going_up)),
+            "going_up": going_up,
+            "verified": merged,
+            "filtered_metrics": filtered,
+            "rsi_max": rsi_max,
+            "rsi_max_label": rsi_max_label,
+            "price_min": float(price_min),
+            "price_max": float(price_max),
+            "min_volume": int(min_volume),
+            "update_favorites": bool(update_favorites),
+            "elapsed_seconds": elapsed,
+        }
+        st.session_state.pop("going_up_going_up_results", None)
+
+        st.success(
+            f"Scanned {len(metrics)} · above MAs {len(above_ma)} · after filters {len(filtered)} · "
+            f"Going Up verified {len(going_up)} · {_format_scan_duration(elapsed)}."
+        )
+        if update_favorites:
+            if going_up:
+                st.info(f"Favorites replaced with {len(going_up)} Going Up symbol(s): {', '.join(going_up)}.")
+            else:
+                st.warning("No Going Up symbols after verification. Favorites were cleared for this run.")
+        elif going_up:
+            st.caption(
+                f"Verified Going Up (Favorites unchanged): {', '.join(going_up)}."
+            )
+
+    _render_going_up_one_step_results(
+        rsi_max=rsi_max,
+        rsi_max_label=rsi_max_label,
+        price_min=float(price_min),
+        price_max=float(price_max),
+        min_volume=int(min_volume),
+    )
+
+
+def _format_scan_duration(seconds: float) -> str:
+    """Format seconds as a compact remaining/elapsed duration."""
+    total = max(0, int(round(float(seconds or 0))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _estimate_going_up_scan_seconds(symbol_count: int, *, reuse_available: bool) -> float:
+    """Rough pre-run estimate so the user knows what to expect."""
+    if reuse_available:
+        return max(12.0, symbol_count * 0.01 + 20.0)
+    # Parallel history load is paced near the provider interval, plus later shortlist work.
+    return max(20.0, symbol_count * 0.42 + 25.0)
+
+
+class _GoingUpScanClock:
+    """Live elapsed / remaining / finish-time display for the Going Up scan."""
+
+    def __init__(self, label: str = "Going Up") -> None:
+        self.label = label
+        self.started_at = time.perf_counter()
+        self.phase_started_at = self.started_at
+        self.phase_name = ""
+        self.boxes = st.columns(4)
+        self.elapsed_box = self.boxes[0].empty()
+        self.remaining_box = self.boxes[1].empty()
+        self.finish_box = self.boxes[2].empty()
+        self.phase_box = self.boxes[3].empty()
+        self.progress = st.progress(0.0, text=f"Starting {label} scan...")
+        self.status = st.empty()
+        self._render(elapsed=0.0, remaining=None, phase="Starting", detail="Preparing scan...")
+
+    def update(
+        self,
+        *,
+        done: int,
+        total: int,
+        phase: str,
+        detail: str,
+        remaining_override: float | None = None,
+        overall_fraction: float | None = None,
+    ) -> None:
+        if phase != self.phase_name:
+            self.phase_name = phase
+            self.phase_started_at = time.perf_counter()
+        elapsed = time.perf_counter() - self.started_at
+        if remaining_override is not None:
+            remaining = max(0.0, float(remaining_override))
+        elif done <= 0 or total <= 0:
+            remaining = None
+        else:
+            phase_elapsed = max(time.perf_counter() - self.phase_started_at, 0.001)
+            rate = done / phase_elapsed
+            remaining = max(0.0, (total - done) / rate) if rate > 0 else None
+        fraction = overall_fraction
+        if fraction is None:
+            fraction = (done / total) if total else 0.0
+        self.progress.progress(min(max(float(fraction), 0.0), 1.0), text=phase)
+        self.status.caption(detail)
+        self._render(elapsed=elapsed, remaining=remaining, phase=phase, detail=detail)
+
+    def finish(self, elapsed: float) -> None:
+        self.progress.progress(1.0, text=f"{self.label} scan complete")
+        self.status.caption(f"Finished in {_format_scan_duration(elapsed)}.")
+        self._render(elapsed=elapsed, remaining=0.0, phase="Complete", detail="Scan finished")
+
+    def _render(self, *, elapsed: float, remaining: float | None, phase: str, detail: str) -> None:
+        self.elapsed_box.metric("Elapsed", _format_scan_duration(elapsed))
+        if remaining is None:
+            self.remaining_box.metric("Remaining", "Estimating...")
+            self.finish_box.metric("ETA", "—")
+        else:
+            self.remaining_box.metric("Remaining", _format_scan_duration(remaining))
+            finish_at = datetime.now() + timedelta(seconds=max(0.0, remaining))
+            self.finish_box.metric("ETA", finish_at.strftime("%H:%M:%S"))
+        self.phase_box.metric("Phase", phase)
+
+
+def _load_reusable_going_up_metrics(symbols: list[str], *, rsi_period: int) -> pd.DataFrame | None:
+    """Reuse a recent metrics CSV when it still covers the current universe."""
+    if not GOING_UP_SCAN_RESULTS_FILE.exists():
+        return None
+    age_hours = (time.time() - GOING_UP_SCAN_RESULTS_FILE.stat().st_mtime) / 3600.0
+    if age_hours > GOING_UP_METRICS_REUSE_HOURS:
+        return None
+    if GOING_UP_SCAN_META_FILE.exists():
+        try:
+            meta = json.loads(GOING_UP_SCAN_META_FILE.read_text(encoding="utf-8"))
+            if int(meta.get("rsi_period", rsi_period)) != int(rsi_period):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        frame = pd.read_csv(GOING_UP_SCAN_RESULTS_FILE)
+    except Exception:  # noqa: BLE001
+        return None
+    required = {"Ticker", "Price", "Volume", "RSI", "% Above MA20", "% Above MA40"}
+    if frame.empty or not required.issubset(set(frame.columns)):
+        return None
+    wanted = {str(symbol).upper() for symbol in symbols}
+    have = set(frame["Ticker"].astype(str).str.upper())
+    if len(wanted & have) < max(1, int(0.8 * len(wanted))):
+        return None
+    if "Sector" not in frame.columns:
+        frame["Sector"] = "Unknown"
+    return frame.reset_index(drop=True)
+
+
+def _load_going_up_symbol_metrics(symbol: str, config: GoingUpScanConfig) -> tuple[str, dict | None, str | None]:
+    """Load one symbol history and compute Going Up metrics. Safe for worker threads."""
+    try:
+        history = alpha_vantage_provider.get_price_history(
+            symbol,
+            periods=config.history_periods,
+            timeframe="Daily",
+        )
+        metrics = evaluate_going_up_metrics(history, config)
+    except Exception as exc:  # noqa: BLE001
+        return symbol, None, _short_unavailable_reason(str(exc))
+    if metrics is None:
+        return symbol, None, "Insufficient history for MA/RSI metrics"
+    metrics["Ticker"] = symbol
+    metrics["Sector"] = "Unknown"
+    return symbol, metrics, None
 
 
 def _scan_universe_for_going_up_metrics(
@@ -139,50 +438,64 @@ def _scan_universe_for_going_up_metrics(
     config: GoingUpScanConfig,
     pause_every: int,
     pause_seconds: int,
+    clock: _GoingUpScanClock | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Collect Going Up filter metrics for every symbol in the universe."""
+    """Collect Going Up metrics in parallel; sector is filled later for the shortlist only."""
     rows = []
     unavailable_rows = []
-    progress = st.progress(0.0, text="Starting Going Up metrics scan...")
-    status = st.empty()
     started_at = time.perf_counter()
-    update_every = max(25, min(100, len(symbols) // 20 or 25))
+    total = max(len(symbols), 1)
+    workers = min(GOING_UP_SCAN_WORKERS, max(1, len(symbols)))
 
-    for index, symbol in enumerate(symbols):
-        if index == 0 or (index + 1) % update_every == 0 or index + 1 == len(symbols):
-            elapsed = time.perf_counter() - started_at
-            status.caption(
-                f"Checking {symbol} ({index + 1}/{len(symbols)}) · "
-                f"{len(rows)} loaded · {len(unavailable_rows)} unavailable · {elapsed:.1f}s"
-            )
-            progress.progress((index + 1) / len(symbols), text=f"Going Up metrics through {symbol}...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_load_going_up_symbol_metrics, symbol, config): symbol
+            for symbol in symbols
+        }
+        for index, future in enumerate(as_completed(futures), start=1):
+            symbol, metrics, reason = future.result()
+            if reason:
+                unavailable_rows.append({"Symbol": symbol, "Reason": reason})
+            elif metrics is not None:
+                rows.append(metrics)
 
-        try:
-            history = alpha_vantage_provider.get_price_history(
-                symbol,
-                periods=config.history_periods,
-                timeframe="Daily",
-            )
-            metrics = evaluate_going_up_metrics(history, config)
-        except Exception as exc:  # noqa: BLE001
-            unavailable_rows.append({"Symbol": symbol, "Reason": _short_unavailable_reason(str(exc))})
-            continue
+            remaining_metrics = None
+            if index >= 3:
+                phase_elapsed = max(time.perf_counter() - started_at, 0.001)
+                remaining_metrics = (total - index) * (phase_elapsed / index)
+                # Leave room for sector + verification after metrics.
+                remaining_metrics += 12.0
 
-        if metrics is None:
-            unavailable_rows.append({"Symbol": symbol, "Reason": "Insufficient history for MA/RSI metrics"})
-            continue
+            if clock is not None and (index == 1 or index == total or index % 2 == 0):
+                clock.update(
+                    done=index,
+                    total=total,
+                    phase="Loading metrics",
+                    detail=(
+                        f"{symbol} ({index}/{len(symbols)}) · "
+                        f"{len(rows)} loaded · {len(unavailable_rows)} unavailable"
+                    ),
+                    remaining_override=remaining_metrics,
+                    overall_fraction=0.72 * (index / total),
+                )
 
-        metrics["Ticker"] = symbol
-        rows.append(metrics)
+            if (
+                pause_every > 0
+                and pause_seconds > 0
+                and index % pause_every == 0
+                and index < len(symbols)
+            ):
+                if clock is not None:
+                    clock.update(
+                        done=index,
+                        total=total,
+                        phase="Paused",
+                        detail=f"Paused after {index} symbols for {pause_seconds}s to respect API limits.",
+                        remaining_override=(remaining_metrics or 0) + pause_seconds,
+                        overall_fraction=0.72 * (index / total),
+                    )
+                time.sleep(pause_seconds)
 
-        if pause_every > 0 and pause_seconds > 0 and (index + 1) % pause_every == 0 and index + 1 < len(symbols):
-            status.caption(
-                f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits."
-            )
-            time.sleep(pause_seconds)
-
-    progress.empty()
-    status.empty()
     if not rows:
         frame = pd.DataFrame(rows)
     else:
@@ -195,83 +508,257 @@ def _scan_universe_for_going_up_metrics(
     return frame, pd.DataFrame(unavailable_rows)
 
 
-def _render_going_up_results(results: pd.DataFrame) -> None:
-    """Render price/volume/RSI/MA filters and Going Up report verification."""
-    st.markdown("#### Stage 2 — Filter by price, volume, RSI, and distance above MAs")
+def _going_up_sector_for_symbol(symbol: str) -> str:
+    """Fetch sector from Alpha Vantage overview; never fail the metrics row."""
+    try:
+        overview = alpha_vantage_provider.get_company_overview(symbol)
+        sector = str(overview.get("sector") or "").strip()
+        return sector or "Unknown"
+    except Exception:  # noqa: BLE001
+        return "Unknown"
 
-    price_min = float(results["Price"].min())
-    price_max = float(results["Price"].max())
-    slider_max = price_max if price_max > price_min else price_min + 1.0
-    rsi_min = float(results["RSI"].min())
-    rsi_max = float(results["RSI"].max())
-    ma20_min = float(results["% Above MA20"].min())
-    ma20_max = float(results["% Above MA20"].max())
-    ma40_min = float(results["% Above MA40"].min())
-    ma40_max = float(results["% Above MA40"].max())
 
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        price_range = st.slider(
-            "Price range",
-            min_value=price_min,
-            max_value=slider_max,
-            value=(price_min, slider_max),
-            step=1.0,
-            key="going_up_price_range",
-        )
-    with col2:
-        rsi_range = st.slider(
-            "RSI range",
-            min_value=max(0.0, rsi_min),
-            max_value=min(100.0, max(rsi_max, rsi_min + 1)),
-            value=(max(0.0, rsi_min), min(100.0, max(rsi_max, rsi_min + 1))),
-            step=1.0,
-            key="going_up_rsi_range",
-        )
-    with col3:
-        min_volume = st.number_input(
-            "Minimum latest volume",
-            min_value=0,
-            value=0,
-            step=100_000,
-            key="going_up_min_volume",
-        )
+def _attach_going_up_sectors(frame: pd.DataFrame, clock: _GoingUpScanClock | None = None) -> pd.DataFrame:
+    """Fill Sector only for shortlist rows that still need it."""
+    if frame is None or frame.empty:
+        return frame if frame is not None else pd.DataFrame()
+    result = frame.copy()
+    if "Sector" not in result.columns:
+        result["Sector"] = "Unknown"
+    pending_idx = [
+        idx
+        for idx, row in result.iterrows()
+        if str(row.get("Sector") or "").strip() in {"", "Unknown", "nan", "None"}
+    ]
+    total = max(len(pending_idx), 1)
+    started_at = time.perf_counter()
+    for step, idx in enumerate(pending_idx, start=1):
+        symbol = str(result.at[idx, "Ticker"])
+        result.at[idx, "Sector"] = _going_up_sector_for_symbol(symbol)
+        if clock is not None:
+            phase_elapsed = max(time.perf_counter() - started_at, 0.001)
+            remaining = (len(pending_idx) - step) * (phase_elapsed / step) + max(4.0, len(result) * 1.5)
+            clock.update(
+                done=step,
+                total=total,
+                phase="Loading sectors",
+                detail=f"Sector for {symbol} ({step}/{len(pending_idx)})",
+                remaining_override=remaining,
+                overall_fraction=0.72 + 0.08 * (step / total),
+            )
+    return result
 
-    col1, col2 = st.columns(2)
-    with col1:
-        ma20_range = st.slider(
-            "% Above MA20",
-            min_value=min(ma20_min, -50.0),
-            max_value=max(ma20_max, 50.0),
-            value=(ma20_min, ma20_max if ma20_max > ma20_min else ma20_min + 0.1),
-            step=0.5,
-            key="going_up_ma20_range",
-        )
-    with col2:
-        ma40_range = st.slider(
-            "% Above MA40",
-            min_value=min(ma40_min, -50.0),
-            max_value=max(ma40_max, 50.0),
-            value=(ma40_min, ma40_max if ma40_max > ma40_min else ma40_min + 0.1),
-            step=0.5,
-            key="going_up_ma40_range",
-        )
 
-    filtered = results[
-        (results["Price"].between(price_range[0], price_range[1]))
-        & (results["RSI"].between(rsi_range[0], rsi_range[1]))
-        & (results["Volume"] >= min_volume)
-        & (results["% Above MA20"].between(ma20_range[0], ma20_range[1]))
-        & (results["% Above MA40"].between(ma40_range[0], ma40_range[1]))
+def _filter_going_up_above_mas(results: pd.DataFrame) -> pd.DataFrame:
+    """Keep symbols with price above both MA20 and MA40."""
+    if results is None or results.empty:
+        return pd.DataFrame()
+    return results[
+        (results["% Above MA20"] > 0) & (results["% Above MA40"] > 0)
     ].reset_index(drop=True)
 
-    if filtered.empty:
-        st.warning("No symbols match the current filters.")
+
+def _filter_going_up_metrics(
+    results: pd.DataFrame,
+    *,
+    rsi_max: float,
+    price_min: float,
+    price_max: float,
+    min_volume: int,
+) -> pd.DataFrame:
+    """Apply RSI max / price / volume filters on an already MA-prefiltered frame."""
+    if results is None or results.empty:
+        return pd.DataFrame()
+    upper = max(float(price_max), float(price_min))
+    return results[
+        (results["RSI"] < float(rsi_max))
+        & (results["Price"].between(float(price_min), upper))
+        & (results["Volume"] >= int(min_volume))
+    ].reset_index(drop=True)
+
+
+def _verify_going_up_shortlist(
+    shortlist: pd.DataFrame,
+    clock: _GoingUpScanClock | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Run full report verification only on the filtered shortlist."""
+    if shortlist is None or shortlist.empty or "Ticker" not in shortlist.columns:
+        return pd.DataFrame(), []
+
+    symbols = [str(symbol).upper() for symbol in shortlist["Ticker"].tolist() if str(symbol).strip()]
+    symbols = list(dict.fromkeys(symbols))
+    if not symbols:
+        return pd.DataFrame(), []
+
+    rows: list[dict] = []
+    going_up: list[str] = []
+    started_at = time.perf_counter()
+    total = len(symbols)
+    for index, symbol in enumerate(symbols, start=1):
+        batch_rows, batch_going_up = verify_going_up_symbols([symbol])
+        rows.extend(batch_rows)
+        going_up.extend(batch_going_up)
+        if clock is not None:
+            phase_elapsed = max(time.perf_counter() - started_at, 0.001)
+            remaining = (total - index) * (phase_elapsed / index)
+            clock.update(
+                done=index,
+                total=total,
+                phase="Verifying reports",
+                detail=f"Verifying {symbol} ({index}/{total})",
+                remaining_override=remaining,
+                overall_fraction=0.80 + 0.20 * (index / total),
+            )
+
+    verified = pd.DataFrame(rows)
+    if not verified.empty:
+        direction_rank = {
+            GOING_UP: 0,
+            "Sideways": 1,
+            "Going down": 2,
+            "Unavailable": 3,
+        }
+        verified["_rank"] = verified["Direction"].map(direction_rank).fillna(9)
+        verified = verified.sort_values(["_rank", "Score"], ascending=[True, False]).drop(columns=["_rank"])
+        verified = verified.reset_index(drop=True)
+    return verified, going_up
+
+
+def _merge_going_up_metrics_and_verification(
+    filtered_metrics: pd.DataFrame,
+    verified: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach report lean columns onto the filtered metrics shortlist (keeps Price/Sector)."""
+    if filtered_metrics is None or filtered_metrics.empty:
+        return pd.DataFrame()
+    base = filtered_metrics.copy()
+    if verified is None or verified.empty:
+        for col in ("Direction", "Score", "Technical", "Fundamental", "Options", "Sentiment", "Notes"):
+            if col not in base.columns:
+                base[col] = pd.NA
+        return _order_going_up_result_columns(base)
+
+    merge_cols = [c for c in ("Ticker", "Direction", "Score", "Technical", "Fundamental", "Options", "Sentiment", "Notes") if c in verified.columns]
+    merged = base.merge(verified[merge_cols], on="Ticker", how="left")
+    if "Direction" in merged.columns:
+        direction_rank = {
+            GOING_UP: 0,
+            "Sideways": 1,
+            "Going down": 2,
+            "Unavailable": 3,
+        }
+        merged["_rank"] = merged["Direction"].map(direction_rank).fillna(9)
+        merged = merged.sort_values(["_rank", "Score"], ascending=[True, False], na_position="last")
+        merged = merged.drop(columns=["_rank"]).reset_index(drop=True)
+    return _order_going_up_result_columns(merged)
+
+
+def _order_going_up_result_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    preferred = [
+        "Ticker",
+        "Price",
+        "Sector",
+        "RSI",
+        "Volume",
+        "Avg Volume 20D",
+        "% Above MA20",
+        "% Above MA40",
+        "Direction",
+        "Score",
+        "Technical",
+        "Fundamental",
+        "Options",
+        "Sentiment",
+        "Date",
+        "MA20",
+        "MA40",
+        "Notes",
+    ]
+    ordered = [col for col in preferred if col in frame.columns]
+    ordered.extend([col for col in frame.columns if col not in ordered])
+    return frame[ordered]
+
+
+def _render_going_up_one_step_results(
+    *,
+    rsi_max: float,
+    rsi_max_label: str,
+    price_min: float,
+    price_max: float,
+    min_volume: int,
+) -> None:
+    """Show last-run verified table, plus live refilter of cached metrics without re-verify."""
+    metrics = st.session_state.get("going_up_scan_results")
+    unavailable = st.session_state.get("going_up_scan_unavailable", pd.DataFrame())
+    last_run = st.session_state.get("going_up_last_run")
+
+    if metrics is None or getattr(metrics, "empty", True):
+        _render_unavailable_symbols(unavailable)
+        st.info("Set filters and click **Run Going Up Scan** to load metrics, filter, and verify.")
         return
 
-    st.caption(f"Showing {len(filtered)} of {len(results)} symbols after filters.")
+    above_ma = _filter_going_up_above_mas(metrics)
+    live_filtered = _filter_going_up_metrics(
+        above_ma,
+        rsi_max=rsi_max,
+        price_min=price_min,
+        price_max=price_max,
+        min_volume=min_volume,
+    )
+
+    st.caption(
+        f"Cached scan: **{len(metrics)}** loaded · **{len(above_ma)}** above MA20/MA40 · "
+        f"**{len(live_filtered)}** match current filters ({rsi_max_label}, "
+        f"${price_min:,.2f}–${price_max:,.2f}, vol ≥ {min_volume:,}). "
+        "Changing filters refilters cached metrics only — click Run to re-verify reports."
+    )
+
+    if isinstance(last_run, dict) and isinstance(last_run.get("verified"), pd.DataFrame):
+        verified = last_run["verified"]
+        going_up = last_run.get("going_up") or []
+        st.markdown("#### Last run — verified shortlist")
+        st.caption(
+            f"Run filters: {last_run.get('rsi_max_label', '—')} · "
+            f"${float(last_run.get('price_min', 0)):,.2f}–${float(last_run.get('price_max', 0)):,.2f} · "
+            f"min vol {int(last_run.get('min_volume', 0)):,} · "
+            f"Going Up {int(last_run.get('going_up_count', 0))} · "
+            f"Favorites {'updated' if last_run.get('update_favorites') else 'unchanged'}."
+        )
+        if verified is None or verified.empty:
+            st.warning("Last run produced no shortlist after filters.")
+        else:
+            _render_going_up_dataframe(verified)
+            if going_up:
+                st.caption(f"Verified Going Up: {', '.join(going_up)}")
+
+    st.markdown("#### Live filter preview (cached metrics)")
+    if live_filtered.empty:
+        st.warning("No cached symbols match the current filters.")
+    else:
+        preview_cols = [
+            c
+            for c in (
+                "Ticker",
+                "Price",
+                "Sector",
+                "RSI",
+                "Volume",
+                "Avg Volume 20D",
+                "% Above MA20",
+                "% Above MA40",
+                "Date",
+            )
+            if c in live_filtered.columns
+        ]
+        _render_going_up_dataframe(live_filtered[preview_cols] if preview_cols else live_filtered)
+
+    _render_unavailable_symbols(unavailable)
+
+
+def _render_going_up_dataframe(frame: pd.DataFrame) -> None:
+    """Shared dataframe formatting for Going Up results."""
     st.dataframe(
-        filtered,
+        frame,
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -283,14 +770,418 @@ def _render_going_up_results(results: pd.DataFrame) -> None:
             "MA40": st.column_config.NumberColumn("MA40", format="$%.2f"),
             "% Above MA20": st.column_config.NumberColumn("% Above MA20", format="%.2f%%"),
             "% Above MA40": st.column_config.NumberColumn("% Above MA40", format="%.2f%%"),
+            "Score": st.column_config.NumberColumn("Score", format="%+.1f"),
         },
     )
 
-    _render_going_up_verification(
-        filtered,
-        key_prefix="going_up",
-        stage_label="Stage 3",
+
+def _going_down_scan() -> None:
+    """One-step Going Down scan: MA downtrend → RSI/price/volume filters → report verify on shortlist."""
+    st.markdown("**Going Down**")
+    st.caption(
+        "One run loads live metrics for the uploaded universe, keeps symbols below MA20 and MA40, "
+        "applies RSI / price / volume filters, then verifies technical, fundamental, options, and "
+        "sentiment/news reports only on that shortlist. Favorites update only if you check the box below."
     )
+
+    if not alpha_vantage_provider.is_configured():
+        st.error("Alpha Vantage API key is required for live scans. Mock data is not used here.")
+        return
+
+    _render_universe_manager()
+
+    scan_symbols = _resolve_scan_universe()
+    if not scan_symbols:
+        return
+
+    st.markdown("#### Scan filters")
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        rsi_min_label = st.selectbox(
+            "RSI min bucket",
+            options=list(GOING_DOWN_RSI_MIN_OPTIONS.keys()),
+            index=0,
+            key="going_down_rsi_min_bucket",
+            help="Keep symbols whose RSI is strictly above this level (mirror of the Going Up RSI max buckets).",
+        )
+        rsi_min = float(GOING_DOWN_RSI_MIN_OPTIONS[rsi_min_label])
+    with col2:
+        price_min = st.number_input(
+            "Minimum price",
+            min_value=0.0,
+            value=0.0,
+            step=1.0,
+            key="going_down_price_min",
+        )
+        price_max = st.number_input(
+            "Maximum price",
+            min_value=0.0,
+            value=10_000.0,
+            step=1.0,
+            key="going_down_price_max",
+        )
+    with col3:
+        min_volume = st.number_input(
+            "Minimum latest volume",
+            min_value=0,
+            value=0,
+            step=100_000,
+            key="going_down_min_volume",
+        )
+        update_favorites = st.checkbox(
+            "Also update Favorites",
+            value=False,
+            key="going_down_update_favorites",
+            help="When checked, Favorites are replaced with symbols whose verified report lean is Going Down.",
+        )
+        reuse_metrics = st.checkbox(
+            "Reuse recent metrics cache",
+            value=True,
+            key="going_down_reuse_metrics",
+            help="Skip reloading history when a metrics file from the last 18 hours is available.",
+        )
+
+    if price_max < price_min:
+        st.warning("Maximum price must be greater than or equal to minimum price.")
+        return
+
+    with st.expander("Advanced scan settings", expanded=False):
+        adv1, adv2, adv3 = st.columns(3)
+        with adv1:
+            rsi_period = st.number_input(
+                "RSI period",
+                min_value=2,
+                max_value=50,
+                value=9,
+                step=1,
+                key="going_down_rsi_period",
+            )
+        with adv2:
+            pause_every = st.number_input(
+                "Pause after this many symbols",
+                min_value=25,
+                max_value=1000,
+                value=250,
+                step=25,
+                key="going_down_pause_every",
+            )
+        with adv3:
+            pause_seconds = st.number_input(
+                "Pause duration in seconds",
+                min_value=0,
+                max_value=600,
+                value=0,
+                step=5,
+                key="going_down_pause_seconds",
+            )
+
+    scan_config = GoingUpScanConfig(rsi_period=int(rsi_period))
+    cached_metrics = (
+        _load_reusable_going_up_metrics(scan_symbols, rsi_period=int(rsi_period))
+        if reuse_metrics
+        else None
+    )
+    estimate_seconds = _estimate_going_up_scan_seconds(
+        len(scan_symbols),
+        reuse_available=cached_metrics is not None,
+    )
+    st.caption(
+        f"Ready to scan **{len(scan_symbols)}** symbols · downtrend = price below MA20 & MA40 · "
+        f"{rsi_min_label} · price ${price_min:,.2f}–${price_max:,.2f} · min volume {int(min_volume):,}."
+    )
+    if cached_metrics is not None:
+        st.caption(
+            f"Recent metrics cache found ({len(cached_metrics)} symbols). "
+            f"Estimated run time with reuse: about {_format_scan_duration(estimate_seconds)}."
+        )
+    else:
+        st.caption(
+            f"Estimated first-pass time: about {_format_scan_duration(estimate_seconds)} "
+            f"for {len(scan_symbols)} symbols (history load in parallel; sector only on the shortlist)."
+        )
+
+    if st.button("Run Going Down Scan", type="primary", key="going_down_run_scan"):
+        clock = _GoingUpScanClock(label="Going Down")
+        run_started = time.perf_counter()
+        if reuse_metrics and cached_metrics is not None:
+            metrics = cached_metrics
+            unavailable = pd.DataFrame()
+            clock.update(
+                done=1,
+                total=1,
+                phase="Reusing recent metrics cache",
+                detail=f"{len(metrics)} symbols loaded from cache",
+                remaining_override=max(8.0, len(metrics) * 0.002),
+            )
+        else:
+            metrics, unavailable = _scan_universe_for_going_up_metrics(
+                scan_symbols,
+                scan_config,
+                pause_every=int(pause_every),
+                pause_seconds=int(pause_seconds),
+                clock=clock,
+            )
+        st.session_state.going_down_scan_results = metrics
+        st.session_state.going_down_scan_unavailable = unavailable
+        if not metrics.empty:
+            GOING_UP_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            metrics.to_csv(GOING_UP_SCAN_RESULTS_FILE, index=False)
+            GOING_UP_SCAN_META_FILE.write_text(
+                json.dumps({"rsi_period": int(rsi_period), "saved_at": time.time()}),
+                encoding="utf-8",
+            )
+
+        below_ma = _filter_going_down_below_mas(metrics)
+        filtered = _filter_going_down_metrics(
+            below_ma,
+            rsi_min=rsi_min,
+            price_min=float(price_min),
+            price_max=float(price_max),
+            min_volume=int(min_volume),
+        )
+        filtered = _attach_going_up_sectors(filtered, clock=clock)
+        if not filtered.empty and "Sector" in filtered.columns and not metrics.empty:
+            sector_map = dict(zip(filtered["Ticker"].astype(str), filtered["Sector"].astype(str)))
+            metrics = metrics.copy()
+            if "Sector" not in metrics.columns:
+                metrics["Sector"] = "Unknown"
+            metrics["Sector"] = metrics.apply(
+                lambda row: sector_map.get(str(row.get("Ticker")), row.get("Sector") or "Unknown"),
+                axis=1,
+            )
+            st.session_state.going_down_scan_results = metrics
+            metrics.to_csv(GOING_UP_SCAN_RESULTS_FILE, index=False)
+
+        verified, going_down = _verify_going_down_shortlist(filtered, clock=clock)
+        merged = _merge_going_down_metrics_and_verification(filtered, verified)
+
+        if update_favorites:
+            st.session_state.watchlist = save_favorite_symbols(going_down)
+
+        elapsed = time.perf_counter() - run_started
+        clock.finish(elapsed)
+        st.session_state.going_down_last_run = {
+            "metrics_count": int(len(metrics)),
+            "below_ma_count": int(len(below_ma)),
+            "filtered_count": int(len(filtered)),
+            "going_down_count": int(len(going_down)),
+            "going_down": going_down,
+            "verified": merged,
+            "filtered_metrics": filtered,
+            "rsi_min": rsi_min,
+            "rsi_min_label": rsi_min_label,
+            "price_min": float(price_min),
+            "price_max": float(price_max),
+            "min_volume": int(min_volume),
+            "update_favorites": bool(update_favorites),
+            "elapsed_seconds": elapsed,
+        }
+
+        st.success(
+            f"Scanned {len(metrics)} · below MAs {len(below_ma)} · after filters {len(filtered)} · "
+            f"Going Down verified {len(going_down)} · {_format_scan_duration(elapsed)}."
+        )
+        if update_favorites:
+            if going_down:
+                st.info(
+                    f"Favorites replaced with {len(going_down)} Going Down symbol(s): {', '.join(going_down)}."
+                )
+            else:
+                st.warning("No Going Down symbols after verification. Favorites were cleared for this run.")
+        elif going_down:
+            st.caption(f"Verified Going Down (Favorites unchanged): {', '.join(going_down)}.")
+
+    _render_going_down_one_step_results(
+        rsi_min=rsi_min,
+        rsi_min_label=rsi_min_label,
+        price_min=float(price_min),
+        price_max=float(price_max),
+        min_volume=int(min_volume),
+    )
+
+
+def _filter_going_down_below_mas(results: pd.DataFrame) -> pd.DataFrame:
+    """Keep symbols with price below both MA20 and MA40."""
+    if results is None or results.empty:
+        return pd.DataFrame()
+    return results[
+        (results["% Above MA20"] < 0) & (results["% Above MA40"] < 0)
+    ].reset_index(drop=True)
+
+
+def _filter_going_down_metrics(
+    results: pd.DataFrame,
+    *,
+    rsi_min: float,
+    price_min: float,
+    price_max: float,
+    min_volume: int,
+) -> pd.DataFrame:
+    """Apply RSI min / price / volume filters on an already MA-prefiltered frame."""
+    if results is None or results.empty:
+        return pd.DataFrame()
+    upper = max(float(price_max), float(price_min))
+    return results[
+        (results["RSI"] > float(rsi_min))
+        & (results["Price"].between(float(price_min), upper))
+        & (results["Volume"] >= int(min_volume))
+    ].reset_index(drop=True)
+
+
+def _verify_going_down_shortlist(
+    shortlist: pd.DataFrame,
+    clock: _GoingUpScanClock | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Run full report verification only on the filtered Going Down shortlist."""
+    if shortlist is None or shortlist.empty or "Ticker" not in shortlist.columns:
+        return pd.DataFrame(), []
+
+    symbols = [str(symbol).upper() for symbol in shortlist["Ticker"].tolist() if str(symbol).strip()]
+    symbols = list(dict.fromkeys(symbols))
+    if not symbols:
+        return pd.DataFrame(), []
+
+    rows: list[dict] = []
+    going_down: list[str] = []
+    started_at = time.perf_counter()
+    total = len(symbols)
+    for index, symbol in enumerate(symbols, start=1):
+        batch_rows, batch_going_down = verify_going_down_symbols([symbol])
+        rows.extend(batch_rows)
+        going_down.extend(batch_going_down)
+        if clock is not None:
+            phase_elapsed = max(time.perf_counter() - started_at, 0.001)
+            remaining = (total - index) * (phase_elapsed / index)
+            clock.update(
+                done=index,
+                total=total,
+                phase="Verifying reports",
+                detail=f"Verifying {symbol} ({index}/{total})",
+                remaining_override=remaining,
+                overall_fraction=0.80 + 0.20 * (index / total),
+            )
+
+    verified = pd.DataFrame(rows)
+    if not verified.empty:
+        direction_rank = {
+            GOING_DOWN: 0,
+            "Sideways": 1,
+            GOING_UP: 2,
+            "Unavailable": 3,
+        }
+        verified["_rank"] = verified["Direction"].map(direction_rank).fillna(9)
+        verified = verified.sort_values(["_rank", "Score"], ascending=[True, True]).drop(columns=["_rank"])
+        verified = verified.reset_index(drop=True)
+    return verified, going_down
+
+
+def _merge_going_down_metrics_and_verification(
+    filtered_metrics: pd.DataFrame,
+    verified: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach report lean columns onto the filtered Going Down shortlist."""
+    if filtered_metrics is None or filtered_metrics.empty:
+        return pd.DataFrame()
+    base = filtered_metrics.copy()
+    if verified is None or verified.empty:
+        for col in ("Direction", "Score", "Technical", "Fundamental", "Options", "Sentiment", "Notes"):
+            if col not in base.columns:
+                base[col] = pd.NA
+        return _order_going_up_result_columns(base)
+
+    merge_cols = [
+        c
+        for c in ("Ticker", "Direction", "Score", "Technical", "Fundamental", "Options", "Sentiment", "Notes")
+        if c in verified.columns
+    ]
+    merged = base.merge(verified[merge_cols], on="Ticker", how="left")
+    if "Direction" in merged.columns:
+        direction_rank = {
+            GOING_DOWN: 0,
+            "Sideways": 1,
+            GOING_UP: 2,
+            "Unavailable": 3,
+        }
+        merged["_rank"] = merged["Direction"].map(direction_rank).fillna(9)
+        merged = merged.sort_values(["_rank", "Score"], ascending=[True, True], na_position="last")
+        merged = merged.drop(columns=["_rank"]).reset_index(drop=True)
+    return _order_going_up_result_columns(merged)
+
+
+def _render_going_down_one_step_results(
+    *,
+    rsi_min: float,
+    rsi_min_label: str,
+    price_min: float,
+    price_max: float,
+    min_volume: int,
+) -> None:
+    """Show last-run Going Down verified table, plus live refilter of cached metrics."""
+    metrics = st.session_state.get("going_down_scan_results")
+    unavailable = st.session_state.get("going_down_scan_unavailable", pd.DataFrame())
+    last_run = st.session_state.get("going_down_last_run")
+
+    if metrics is None or getattr(metrics, "empty", True):
+        _render_unavailable_symbols(unavailable)
+        st.info("Set filters and click **Run Going Down Scan** to load metrics, filter, and verify.")
+        return
+
+    below_ma = _filter_going_down_below_mas(metrics)
+    live_filtered = _filter_going_down_metrics(
+        below_ma,
+        rsi_min=rsi_min,
+        price_min=price_min,
+        price_max=price_max,
+        min_volume=min_volume,
+    )
+
+    st.caption(
+        f"Cached scan: **{len(metrics)}** loaded · **{len(below_ma)}** below MA20/MA40 · "
+        f"**{len(live_filtered)}** match current filters ({rsi_min_label}, "
+        f"${price_min:,.2f}–${price_max:,.2f}, vol ≥ {min_volume:,}). "
+        "Changing filters refilters cached metrics only — click Run to re-verify reports."
+    )
+
+    if isinstance(last_run, dict) and isinstance(last_run.get("verified"), pd.DataFrame):
+        verified = last_run["verified"]
+        going_down = last_run.get("going_down") or []
+        st.markdown("#### Last run — verified shortlist")
+        st.caption(
+            f"Run filters: {last_run.get('rsi_min_label', '—')} · "
+            f"${float(last_run.get('price_min', 0)):,.2f}–${float(last_run.get('price_max', 0)):,.2f} · "
+            f"min vol {int(last_run.get('min_volume', 0)):,} · "
+            f"Going Down {int(last_run.get('going_down_count', 0))} · "
+            f"Favorites {'updated' if last_run.get('update_favorites') else 'unchanged'}."
+        )
+        if verified is None or verified.empty:
+            st.warning("Last run produced no shortlist after filters.")
+        else:
+            _render_going_up_dataframe(verified)
+            if going_down:
+                st.caption(f"Verified Going Down: {', '.join(going_down)}")
+
+    st.markdown("#### Live filter preview (cached metrics)")
+    if live_filtered.empty:
+        st.warning("No cached symbols match the current filters.")
+    else:
+        preview_cols = [
+            c
+            for c in (
+                "Ticker",
+                "Price",
+                "Sector",
+                "RSI",
+                "Volume",
+                "Avg Volume 20D",
+                "% Above MA20",
+                "% Above MA40",
+                "Date",
+            )
+            if c in live_filtered.columns
+        ]
+        _render_going_up_dataframe(live_filtered[preview_cols] if preview_cols else live_filtered)
+
+    _render_unavailable_symbols(unavailable)
 
 
 def _bottom_phising() -> None:
@@ -1476,6 +2367,10 @@ def _clear_scan_results_after_universe_change() -> None:
         "going_up_scan_results",
         "going_up_scan_unavailable",
         "going_up_going_up_results",
+        "going_up_last_run",
+        "going_down_scan_results",
+        "going_down_scan_unavailable",
+        "going_down_last_run",
         "breakout_scan_results",
         "breakout_scan_unavailable",
         "breakout_refined_results",
