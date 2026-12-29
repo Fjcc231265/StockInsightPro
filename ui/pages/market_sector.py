@@ -16,7 +16,10 @@ from services.market_data_service import (
     get_top_movers_by_direction,
 )
 from services.report_summary_service import DEFAULT_SECTOR_ETFS, build_etf_directional_summary, build_sector_net_takeaway
+import time
+
 from ui.components.cards import render_metric_card, render_score_metric
+from ui.components.search_clock import SearchClock, format_search_duration, progress_clock_callback
 from ui.components.page_router import render_submenu_page
 from ui.pages.news import render_full_news_sentiment_analysis
 from ui.pages.options_intelligence import render_full_options_analysis
@@ -114,6 +117,10 @@ def _render_sector_net_takeaway(sector_df) -> None:
         "leans for XLK, XLC, XLY, XLF, XLV, XLI, XLE, XLP, XLU, XLRE, and XLB — before opening any card. "
         "This can take a few minutes on a cold cache."
     )
+    st.caption(
+        f"Estimated sector takeaway time: about {format_search_duration(len(DEFAULT_SECTOR_ETFS) * 12)} "
+        f"for {len(DEFAULT_SECTOR_ETFS)} sector ETFs."
+    )
 
     col_load, col_refresh = st.columns([2, 1])
     with col_load:
@@ -139,16 +146,20 @@ def _render_sector_net_takeaway(sector_df) -> None:
 
     if load_clicked or cache_key in st.session_state:
         if cache_key not in st.session_state:
-            status = st.empty()
-            progress = st.progress(0.0, text="Building full sector takeaway...")
+            clock = SearchClock(label="Sector takeaway")
+            started = time.perf_counter()
             try:
-                def _progress(message: str, *, step: int | None = None, total: int | None = None) -> None:
-                    status.caption(message)
-                    if step is not None and total:
-                        progress.progress(min(1.0, float(step) / float(total)), text=message)
-
-                status.caption(
-                    "Building full sector takeaway (performance + technical D/W/M + options) for 11 ETFs..."
+                _progress = progress_clock_callback(
+                    clock,
+                    estimated_steps=len(DEFAULT_SECTOR_ETFS) + 1,
+                    phase="Building sector takeaway",
+                )
+                clock.update(
+                    done=0,
+                    total=len(DEFAULT_SECTOR_ETFS) + 1,
+                    phase="Building sector takeaway",
+                    detail="Building full sector takeaway (performance + technical D/W/M + options) for 11 ETFs...",
+                    remaining_override=float(len(DEFAULT_SECTOR_ETFS) * 12),
                 )
                 takeaway = build_sector_net_takeaway(sector_df, progress_callback=_progress, deep=True)
                 st.session_state[cache_key] = takeaway
@@ -156,11 +167,8 @@ def _render_sector_net_takeaway(sector_df) -> None:
                     ticker = str(report.get("ticker", "")).upper()
                     if ticker and report.get("direction") != "Unavailable":
                         st.session_state[f"sector_etf_summary_{ticker}"] = report
-                status.empty()
-                progress.empty()
+                clock.finish(time.perf_counter() - started)
             except Exception as exc:  # noqa: BLE001
-                status.empty()
-                progress.empty()
                 st.error(f"Could not build sector takeaway: {exc}")
                 return
 

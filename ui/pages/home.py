@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import pandas as pd
 import streamlit as st
@@ -21,8 +22,10 @@ from services.report_summary_service import (
     build_etf_directional_summary,
     build_market_net_takeaway,
     build_symbol_net_takeaway,
+    classify_market_lean_from_takeaway,
 )
 from ui.components.cards import render_metric_card, render_score_metric
+from ui.components.search_clock import SearchClock, format_search_duration, progress_clock_callback
 from ui.components.charts import price_line_chart, vix_fear_gauge, vix_regime_history_chart
 from ui.components.layout import render_panel
 from ui.pages.fundamental import render_full_fundamental_analysis
@@ -173,50 +176,10 @@ def _map_takeaway_to_lean_regime(takeaway: dict | None) -> dict:
             "reason": "Build the Live Snapshot takeaway first to map today’s lean into a cash / strategy regime.",
         }
 
-    headline = str(takeaway.get("headline") or "").lower()
+    classified = classify_market_lean_from_takeaway(takeaway)
+    regime = classified["regime"]
+    reason = classified["reason"]
     composite = float(takeaway.get("composite") or 0.0)
-    vix = takeaway.get("vix") or {}
-    vix_regime = str(vix.get("regime") or "").lower()
-    credit = takeaway.get("credit_stress") or {}
-    credit_score = float(credit.get("score") or 0.0)
-    credit_regime = str(credit.get("regime") or "").lower()
-
-    extreme = (
-        composite <= -0.85
-        or "extreme" in vix_regime
-        or "severe" in credit_regime
-        or credit_score <= -0.7
-    )
-    if extreme or "extreme risk-off" in headline:
-        regime = "Extreme Risk-off"
-        reason = (
-            f"Composite {composite:+.2f} and/or extreme fear / severe credit stress point to capital preservation first."
-        )
-    elif (
-        "defensive" in headline
-        or "risk-off" in headline
-        or composite <= -0.25
-        or "high fear" in vix_regime
-    ):
-        regime = "Defensive / Risk-off"
-        reason = (
-            f"Headline “{takeaway.get('headline')}” with composite {composite:+.2f} favors defense over new index risk."
-        )
-    elif "sideways" in headline or "no clear edge" in headline or abs(composite) < 0.25:
-        regime = "Neutral"
-        reason = (
-            f"No clean directional edge (composite {composite:+.2f}) — keep dry powder and trade selectively."
-        )
-    elif "mildly constructive" in headline or 0.25 <= composite < 0.7:
-        regime = "Moderate Risk-on"
-        reason = (
-            f"Mildly constructive lean (composite {composite:+.2f}) — add exposure selectively, not all-in."
-        )
-    else:
-        regime = "Strong Risk-on"
-        reason = (
-            f"Constructive / risk-on backdrop (composite {composite:+.2f}) — look for active opportunities with risk controls."
-        )
 
     row = next((item for item in _MARKET_LEAN_REGIMES if item["Market Lean"] == regime), None)
     return {
@@ -225,7 +188,7 @@ def _map_takeaway_to_lean_regime(takeaway: dict | None) -> dict:
         "cash": None if row is None else row["Indicative cash"],
         "strategy": None if row is None else row["Strategy"],
         "color": "yellow" if row is None else row["color"],
-        "headline": takeaway.get("headline"),
+        "headline": classified["headline"],
         "composite": composite,
     }
 
@@ -250,7 +213,7 @@ def _render_market_lean_playbook() -> None:
                         padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
                 <div style="font-size:18px;font-weight:700;color:{color};">{mapped.get("regime")}</div>
                 <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
-                    Live headline: <strong>{mapped.get("headline") or "—"}</strong>
+                    Shared market lean: <strong>{mapped.get("headline") or "—"}</strong>
                     · Composite <strong>{float(mapped.get("composite") or 0):+.2f}</strong><br/>
                     Indicative cash: <strong>{mapped.get("cash") or "—"}</strong><br/>
                     Strategy: <strong>{mapped.get("strategy") or "—"}</strong>
@@ -341,7 +304,7 @@ then use the cash band and risk posture as a **tactical framework**, not as an a
     st.markdown(
         """
 1. Build the **Live Snapshot → Net market takeaway**.
-2. Read the lean (constructive / mildly constructive / sideways / cautious / defensive).
+2. Read the same lean shown on Live Snapshot: Strong Risk-on, Moderate Risk-on, Neutral, Defensive / Risk-off, or Extreme Risk-off.
 3. Locate that regime in this table and anchor an **indicative cash band** — not a single exact number.
 4. Inside that band, let **symbol work** (technical, options, fundamental) decide *what* to trade.
 5. If Credit or VIX move into severe stress, prefer the more defensive regime even if the tape still “looks” tradeable.
@@ -405,7 +368,7 @@ def _market_takeaway_indicator_rows(takeaway: dict) -> list[dict]:
     if band and band != "Unavailable":
         credit_read = f"{credit_read} · {band}"
 
-    lean = str(takeaway.get("headline") or "Market lean unavailable")
+    lean = str(classify_market_lean_from_takeaway(takeaway).get("headline") or "Market lean unavailable")
 
     def _row(indicator: str, weight: str, score: float, what: str) -> dict:
         tone, light, color = _signal_from_score(float(score or 0.0))
@@ -483,6 +446,7 @@ def _render_market_net_takeaway() -> None:
         "Synthesizes SPY·QQQ·DIA technical + options leans with VIX, cost of money, labor, and High Yield OAS credit — "
         "so you can see the market message before opening any card."
     )
+    st.caption(f"Estimated market takeaway time: about {format_search_duration(50)}.")
 
     col_load, col_refresh = st.columns([2, 1])
     with col_load:
@@ -509,13 +473,20 @@ def _render_market_net_takeaway() -> None:
 
     if load_clicked or cache_key in st.session_state:
         if cache_key not in st.session_state:
-            status = st.empty()
+            clock = SearchClock(label="Market takeaway")
+            started = time.perf_counter()
             try:
-                def _progress(message: str) -> None:
-                    status.caption(message)
-
-                status.caption(
-                    "Building full market takeaway (technical + options + VIX + rates + labor + credit)..."
+                _progress = progress_clock_callback(
+                    clock,
+                    estimated_steps=8,
+                    phase="Building market takeaway",
+                )
+                clock.update(
+                    done=0,
+                    total=8,
+                    phase="Building market takeaway",
+                    detail="Building full market takeaway (technical + options + VIX + rates + labor + credit)...",
+                    remaining_override=50.0,
                 )
                 takeaway = build_market_net_takeaway(progress_callback=_progress)
                 st.session_state[cache_key] = takeaway
@@ -524,21 +495,21 @@ def _render_market_net_takeaway() -> None:
                     ticker = str(report.get("ticker", "")).upper()
                     if ticker and report.get("direction") != "Unavailable":
                         st.session_state[f"home_etf_summary_{ticker}"] = report
-                status.empty()
+                clock.finish(time.perf_counter() - started)
             except Exception as exc:  # noqa: BLE001
-                status.empty()
                 st.error(f"Could not build market takeaway: {exc}")
                 return
 
         takeaway = st.session_state[cache_key]
-        color = _DIRECTION_COLORS.get(str(takeaway.get("color", "yellow")), "#c9a227")
+        lean = classify_market_lean_from_takeaway(takeaway)
+        color = _DIRECTION_COLORS.get(str(lean.get("color", takeaway.get("color", "yellow"))), "#c9a227")
         st.markdown(
             f"""
             <div style="border:1px solid #d8dee6;border-left:6px solid {color};border-radius:8px;
                         padding:14px 16px;margin:8px 0 12px 0;background:#ffffff;">
-                <div style="font-size:18px;font-weight:700;color:{color};">{takeaway.get("headline", "")}</div>
+                <div style="font-size:18px;font-weight:700;color:{color};">{lean.get("headline", "")}</div>
                 <div style="margin-top:8px;font-size:14px;color:#2d3a4a;line-height:1.45;">
-                    {takeaway.get("recommendation", "")}
+                    {lean.get("recommendation", takeaway.get("recommendation", ""))}
                 </div>
                 <div style="margin-top:10px;font-size:12px;color:#6b7c93;">
                     Composite {float(takeaway.get("composite", 0)):+.2f}
@@ -1506,6 +1477,7 @@ def _render_symbol_net_takeaway(ticker: str) -> None:
         "Synthesizes technical, fundamental, near-term options, and news sentiment for this ticker "
         "before you open the deep-dive tabs."
     )
+    st.caption(f"Estimated symbol takeaway time: about {format_search_duration(35)}.")
 
     col_load, col_refresh = st.columns([2, 1])
     with col_load:
@@ -1534,12 +1506,21 @@ def _render_symbol_net_takeaway(ticker: str) -> None:
         return
 
     if cache_key not in st.session_state:
-        with st.spinner(f"Building full symbol takeaway for {ticker}..."):
-            try:
-                st.session_state[cache_key] = build_symbol_net_takeaway(ticker)
-            except Exception as exc:  # noqa: BLE001
-                st.error(f"Could not build symbol takeaway: {exc}")
-                return
+        clock = SearchClock(label=f"{ticker} symbol takeaway")
+        started = time.perf_counter()
+        try:
+            clock.update(
+                done=0,
+                total=4,
+                phase="Building symbol takeaway",
+                detail=f"Building full symbol takeaway for {ticker}...",
+                remaining_override=35.0,
+            )
+            st.session_state[cache_key] = build_symbol_net_takeaway(ticker)
+            clock.finish(time.perf_counter() - started)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Could not build symbol takeaway: {exc}")
+            return
 
     takeaway = st.session_state[cache_key]
     color = _DIRECTION_COLORS.get(str(takeaway.get("color", "yellow")), "#c9a227")

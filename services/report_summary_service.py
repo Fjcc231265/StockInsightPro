@@ -36,6 +36,12 @@ from services.technical_data_service import get_technical_trend_label, get_writt
 # Re-export shared vocabulary for existing callers (scan trades, UI, etc.).
 __all__ = ["GOING_UP", "GOING_DOWN", "SIDEWAYS"]
 
+MARKET_LEAN_STRONG = "Strong Risk-on"
+MARKET_LEAN_MODERATE = "Moderate Risk-on"
+MARKET_LEAN_NEUTRAL = "Neutral"
+MARKET_LEAN_DEFENSIVE = "Defensive / Risk-off"
+MARKET_LEAN_EXTREME = "Extreme Risk-off"
+
 DEFAULT_MARKET_ETFS = ("SPY", "QQQ", "DIA")
 DEFAULT_SECTOR_ETFS = tuple(item["symbol"] for item in SECTOR_ETF_PROXIES)
 
@@ -304,7 +310,7 @@ def build_market_net_takeaway(
         + 0.12 * credit_score,
         2,
     )
-    headline, color, recommendation = _market_net_recommendation(
+    lean = classify_market_lean_regime(
         composite,
         etf_reports,
         vix,
@@ -314,9 +320,11 @@ def build_market_net_takeaway(
     _emit("Market takeaway ready.")
 
     return {
-        "headline": headline,
-        "recommendation": recommendation,
-        "color": color,
+        "headline": lean["headline"],
+        "lean_regime": lean["regime"],
+        "lean_reason": lean["reason"],
+        "recommendation": lean["recommendation"],
+        "color": lean["color"],
         "composite": composite,
         "etf_avg": round(etf_avg, 2),
         "vix_score": vix_score,
@@ -367,18 +375,19 @@ def _vix_to_market_score(vix: dict[str, Any]) -> tuple[float, str]:
     return score, note
 
 
-def _market_net_recommendation(
+def classify_market_lean_regime(
     composite: float,
     etf_reports: list[dict[str, Any]],
     vix: dict[str, Any],
     *,
     cost_of_money: dict[str, Any] | None = None,
     credit_stress: dict[str, Any] | None = None,
-) -> tuple[str, str, str]:
-    """One-line market state + actionable lean for the snapshot header."""
+) -> dict[str, str]:
+    """Single market-lean criterion shared by Market Snapshot and the playbook."""
     bullish = sum(1 for r in etf_reports if r.get("direction") == GOING_UP)
     bearish = sum(1 for r in etf_reports if r.get("direction") == GOING_DOWN)
-    regime = str(vix.get("regime", "Unknown"))
+    vix_regime = str(vix.get("regime", "Unknown"))
+    vix_regime_l = vix_regime.lower()
     rates = cost_of_money or {}
     credit = credit_stress or {}
     rates_regime = str(rates.get("regime") or "Unavailable")
@@ -386,6 +395,7 @@ def _market_net_recommendation(
     labor_regime = str(labor.get("regime") or "Unavailable")
     labor_scenario = str(labor.get("scenario") or "")
     credit_regime = str(credit.get("regime") or "Unavailable")
+    credit_score = float(credit.get("score") or 0.0)
     hy = credit.get("high_yield_oas") or {}
     ten_year = (rates.get("treasury_10y") or {}).get("value")
     rates_bit = (
@@ -408,65 +418,126 @@ def _market_net_recommendation(
         token in labor_regime.lower()
         for token in ("hawkish", "soft labor", "uncomfortable", "demand risk", "rate-pressure")
     ) and float(labor.get("score") or 0.0) <= -0.35
-    credit_stress_flag = float(credit.get("score") or 0.0) <= -0.4 or any(
+    credit_stress_flag = credit_score <= -0.4 or any(
         token in credit_regime.lower() for token in ("severe", "elevated systemic", "rising systemic")
     )
     labels = ", ".join(
         f"{r.get('ticker')}: {r.get('direction')}" for r in etf_reports if r.get("ticker")
     )
+    detail = f"VIX regime: {vix_regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}."
 
-    if (
-        composite >= 0.7
-        and "elevated" not in regime.lower()
-        and "high" not in regime.lower()
-        and "extreme" not in regime.lower()
-        and not elevated_rates
-        and not labor_stress
-        and not credit_stress_flag
-    ):
-        return (
-            "Market lean: constructive / risk-on",
-            "green",
-            f"Index ETFs, VIX, rates, labor, and credit jointly support selective long exposure "
-            f"({bullish} bullish / {bearish} bearish among SPY·QQQ·DIA). "
-            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
+    # Extreme is reserved for crisis-level stress: deeply negative composite,
+    # spot VIX at extreme levels, or severe credit stress. A relative VIXY
+    # "Extreme (proxy)" percentile is high fear, not crisis cash posture.
+    spot_extreme = bool(vix.get("is_spot_vix")) and vix_regime_l.strip() == "extreme"
+    severe_credit = "severe" in credit_regime.lower() or credit_score <= -0.7
+    extreme = composite <= -0.85 or spot_extreme or severe_credit
+
+    if extreme:
+        regime = MARKET_LEAN_EXTREME
+        color = "red"
+        recommendation = (
+            "Crisis-level stress is present — preserve capital and wait for stabilization "
+            f"before adding index risk. Composite {composite:+.2f}. {detail}"
         )
-    if (
+        reason = (
+            f"Composite {composite:+.2f}, spot extreme VIX, or severe credit stress "
+            "point to capital preservation first."
+        )
+    elif (
         composite <= -0.7
-        or "extreme" in regime.lower()
-        or "high fear" in regime.lower()
+        or "extreme" in vix_regime_l
+        or "high fear" in vix_regime_l
         or elevated_rates
         or labor_stress
         or credit_stress_flag
     ):
-        return (
-            "Market lean: defensive / risk-off",
-            "red",
-            f"Evidence points to elevated stress across tape, rates, labor, and/or credit markets — "
-            f"avoid initiating new long index positions for now. "
-            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
+        regime = MARKET_LEAN_DEFENSIVE
+        color = "red"
+        recommendation = (
+            "Evidence points to elevated stress across tape, rates, labor, and/or credit markets — "
+            f"avoid initiating new long index positions for now. {detail}"
         )
-    if composite <= -0.25:
-        return (
-            "Market lean: cautious / mixed-to-soft",
-            "yellow",
-            f"Tape is soft or mixed; prefer waiting or defined-risk only rather than aggressive new longs. "
-            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
+        reason = (
+            f"Composite {composite:+.2f} with stress in tape, volatility, rates, labor, or credit "
+            "favors defense over new index risk."
         )
-    if composite >= 0.25:
-        return (
-            "Market lean: mildly constructive",
-            "green",
-            f"Bias mildly favors longs, but confirmation still matters — size carefully and respect rates, labor, and credit. "
-            f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
+    elif (
+        composite >= 0.7
+        and "elevated" not in vix_regime_l
+        and "high" not in vix_regime_l
+        and "extreme" not in vix_regime_l
+        and not elevated_rates
+        and not labor_stress
+        and not credit_stress_flag
+    ):
+        regime = MARKET_LEAN_STRONG
+        color = "green"
+        recommendation = (
+            "Index ETFs, VIX, rates, labor, and credit jointly support selective long exposure "
+            f"({bullish} bullish / {bearish} bearish among SPY·QQQ·DIA). {detail}"
         )
-    return (
-        "Market lean: sideways / no clear edge",
-        "yellow",
-        f"SPY, QQQ, DIA, VIX, rates, labor, and credit signals do not agree on a clean direction — "
-        f"wait for clearer confirmation before adding risk. "
-        f"VIX regime: {regime}.{rates_bit}{labor_bit}{credit_bit} Detail: {labels}.",
+        reason = (
+            f"Constructive backdrop (composite {composite:+.2f}) — look for active opportunities with risk controls."
+        )
+    elif composite >= 0.25:
+        regime = MARKET_LEAN_MODERATE
+        color = "green"
+        recommendation = (
+            "Bias mildly favors longs, but confirmation still matters — size carefully and respect rates, labor, and credit. "
+            f"{detail}"
+        )
+        reason = (
+            f"Mildly constructive lean (composite {composite:+.2f}) — add exposure selectively, not all-in."
+        )
+    else:
+        regime = MARKET_LEAN_NEUTRAL
+        color = "yellow"
+        recommendation = (
+            "SPY, QQQ, DIA, VIX, rates, labor, and credit signals do not agree on a clean direction — "
+            f"wait for clearer confirmation before adding risk. {detail}"
+        )
+        reason = (
+            f"No clean directional edge (composite {composite:+.2f}) — keep dry powder and trade selectively."
+        )
+
+    return {
+        "regime": regime,
+        "headline": f"Market lean: {regime}",
+        "color": color,
+        "recommendation": recommendation,
+        "reason": reason,
+    }
+
+
+def classify_market_lean_from_takeaway(takeaway: dict[str, Any]) -> dict[str, str]:
+    """Recompute the shared lean from a stored market takeaway."""
+    return classify_market_lean_regime(
+        float(takeaway.get("composite") or 0.0),
+        list(takeaway.get("etfs") or []),
+        dict(takeaway.get("vix") or {}),
+        cost_of_money=takeaway.get("cost_of_money") or {},
+        credit_stress=takeaway.get("credit_stress") or {},
     )
+
+
+def _market_net_recommendation(
+    composite: float,
+    etf_reports: list[dict[str, Any]],
+    vix: dict[str, Any],
+    *,
+    cost_of_money: dict[str, Any] | None = None,
+    credit_stress: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
+    """One-line market state + actionable lean for the snapshot header."""
+    lean = classify_market_lean_regime(
+        composite,
+        etf_reports,
+        vix,
+        cost_of_money=cost_of_money,
+        credit_stress=credit_stress,
+    )
+    return lean["headline"], lean["color"], lean["recommendation"]
 
 
 def build_sector_net_takeaway(

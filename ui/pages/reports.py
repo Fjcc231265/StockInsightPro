@@ -16,7 +16,10 @@ from services.pdf_report_service import (
     default_exports_dir,
     save_pdf_to_directory,
 )
+import time
+
 from ui.components.cards import render_score_metric
+from ui.components.search_clock import SearchClock, format_search_duration, progress_clock_callback
 from ui.components.page_router import render_submenu_page
 from utils.constants import COLORS
 
@@ -54,6 +57,12 @@ def _market_sector_report() -> None:
     if depth_key not in st.session_state or st.session_state[depth_key] not in DEPTH_OPTIONS:
         st.session_state[depth_key] = DEPTH_MEDIUM
 
+    st.caption(
+        "Estimated build time: Light about "
+        f"{format_search_duration(45)}, Medium about {format_search_duration(90)}, "
+        f"Complete about {format_search_duration(240)}."
+    )
+
     with st.form("market_sector_report_form", clear_on_submit=False):
         depth = st.radio(
             "Report depth",
@@ -71,15 +80,14 @@ def _market_sector_report() -> None:
         # Always replace cache with the depth chosen in this submit.
         st.session_state.pop(_MARKET_CACHE_KEY, None)
         st.session_state.pop(f"{_MARKET_CACHE_KEY}_stale", None)
-        status = st.empty()
-        progress = st.progress(0.0)
-
-        def _progress(message: str, **kwargs) -> None:
-            status.caption(message)
-            step = kwargs.get("step")
-            total = kwargs.get("total")
-            if step is not None and total:
-                progress.progress(min(1.0, float(step) / float(total)))
+        clock = SearchClock(label="Market & sector PDF")
+        started = time.perf_counter()
+        estimated_steps = 8 if depth == DEPTH_LIGHT else 16 if depth == DEPTH_MEDIUM else 24
+        _progress = progress_clock_callback(
+            clock,
+            estimated_steps=estimated_steps,
+            phase="Building market & sector PDF",
+        )
 
         try:
             report = build_market_sector_pdf_report(
@@ -87,8 +95,7 @@ def _market_sector_report() -> None:
                 progress_callback=_progress,
             )
             st.session_state[_MARKET_CACHE_KEY] = report
-            progress.progress(1.0)
-            status.caption(f"{report.get('depth')} report ready.")
+            clock.finish(time.perf_counter() - started)
             st.success(
                 f"Built **{report.get('depth')}** market & sector PDF "
                 f"({len(report.get('chapter_titles') or [])} chapters)."
@@ -126,6 +133,12 @@ def _current_symbol_report(ticker: str) -> None:
     if depth_key not in st.session_state or st.session_state[depth_key] not in DEPTH_OPTIONS:
         st.session_state[depth_key] = DEPTH_MEDIUM
 
+    st.caption(
+        "Estimated build time: Light about "
+        f"{format_search_duration(20)}, Medium about {format_search_duration(45)}, "
+        f"Complete about {format_search_duration(75)}."
+    )
+
     with st.form("current_symbol_report_form", clear_on_submit=False):
         depth = st.radio(
             "Report depth",
@@ -142,20 +155,23 @@ def _current_symbol_report(ticker: str) -> None:
     if generate:
         st.session_state.pop(_SYMBOL_CACHE_KEY, None)
         st.session_state.pop(f"{_SYMBOL_CACHE_KEY}_stale", None)
-        status = st.empty()
-
-        def _progress(message: str, **_kwargs) -> None:
-            status.caption(message)
+        clock = SearchClock(label=f"{ticker} symbol PDF")
+        started = time.perf_counter()
+        estimated_steps = 4 if depth == DEPTH_LIGHT else 7
+        _progress = progress_clock_callback(
+            clock,
+            estimated_steps=estimated_steps,
+            phase=f"Building {depth} report",
+        )
 
         try:
-            with st.spinner(f"Building {depth} report for {ticker}..."):
-                report = build_symbol_pdf_report(
-                    ticker,
-                    depth,
-                    progress_callback=_progress,
-                )
+            report = build_symbol_pdf_report(
+                ticker,
+                depth,
+                progress_callback=_progress,
+            )
             st.session_state[_SYMBOL_CACHE_KEY] = report
-            status.caption(f"{report.get('depth')} report ready.")
+            clock.finish(time.perf_counter() - started)
             st.success(
                 f"Built **{report.get('depth')}** PDF for {ticker} "
                 f"({len(report.get('chapter_titles') or [])} chapters)."

@@ -385,6 +385,38 @@ class _GoingUpScanClock:
         self.phase_box.metric("Phase", phase)
 
 
+def _estimate_scan_seconds(symbol_count: int, *, seconds_per_symbol: float = 0.9) -> float:
+    """Rough pre-run estimate for sequential universe searches."""
+    return max(8.0, max(int(symbol_count), 0) * float(seconds_per_symbol))
+
+
+def _tick_scan_clock(
+    clock: _GoingUpScanClock | None,
+    *,
+    done: int,
+    total: int,
+    phase: str,
+    detail: str,
+    started_at: float,
+    extra_remaining: float = 0.0,
+) -> None:
+    """Update elapsed / remaining / ETA while a search loop is running."""
+    if clock is None or total <= 0:
+        return
+    elapsed = max(time.perf_counter() - started_at, 0.001)
+    remaining = None
+    if done > 0:
+        remaining = max(0.0, (total - done) * (elapsed / done) + extra_remaining)
+    if done == 1 or done >= total or done % 2 == 0:
+        clock.update(
+            done=done,
+            total=total,
+            phase=phase,
+            detail=detail,
+            remaining_override=remaining,
+        )
+
+
 def _load_reusable_going_up_metrics(symbols: list[str], *, rsi_period: int) -> pd.DataFrame | None:
     """Reuse a recent metrics CSV when it still covers the current universe."""
     if not GOING_UP_SCAN_RESULTS_FILE.exists():
@@ -1247,33 +1279,39 @@ def _bottom_phising() -> None:
         f"Ready to scan **{len(scan_symbols)}** symbols from the CSV file. "
         "This first pass calls only Alpha Vantage RSI, updates the UI in batches, and saves the full RSI table to disk."
     )
+    st.caption(
+        f"Estimated RSI pass time: about {_format_scan_duration(_estimate_scan_seconds(len(scan_symbols), seconds_per_symbol=0.7))}."
+    )
 
     if st.button("Scan CSV RSI for Candidates", type="primary", key="scan_bottom_run_stage1"):
-        with st.spinner(f"Scanning RSI for {len(scan_symbols)} CSV symbols..."):
-            candidates, unavailable, all_rsi = _scan_csv_for_rsi_candidates(
-                scan_symbols,
-                rsi_limit=float(rsi_limit),
-                time_period=int(rsi_period),
-                pause_every=int(pause_every),
-                pause_seconds=int(pause_seconds),
-            )
-            if not all_rsi.empty:
-                RSI_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                all_rsi.to_csv(RSI_SCAN_RESULTS_FILE, index=False)
-            st.session_state.rsi_all_results = all_rsi
-            st.session_state.rsi_candidate_results = candidates
-            st.session_state.rsi_screener_unavailable = unavailable
-            st.session_state.pop("rsi_screener_results", None)
-            st.session_state.pop("rsi_stage3_scores", None)
-            st.session_state.pop("scan_bottom_going_up_results", None)
-            elapsed = all_rsi.attrs.get("elapsed_seconds", 0)
-            st.success(
-                f"Found {len(candidates)} RSI candidates at or below {rsi_limit:.0f}. "
-                f"Favorites are not updated yet — that happens after the Going Up verification. "
-                f"RSI pass completed in {elapsed:.1f} seconds."
-            )
-            if not all_rsi.empty:
-                st.caption(f"Saved full RSI scan to `{RSI_SCAN_RESULTS_FILE}`.")
+        clock = _GoingUpScanClock(label="Bottom Phishing RSI")
+        started = time.perf_counter()
+        candidates, unavailable, all_rsi = _scan_csv_for_rsi_candidates(
+            scan_symbols,
+            rsi_limit=float(rsi_limit),
+            time_period=int(rsi_period),
+            pause_every=int(pause_every),
+            pause_seconds=int(pause_seconds),
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        if not all_rsi.empty:
+            RSI_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            all_rsi.to_csv(RSI_SCAN_RESULTS_FILE, index=False)
+        st.session_state.rsi_all_results = all_rsi
+        st.session_state.rsi_candidate_results = candidates
+        st.session_state.rsi_screener_unavailable = unavailable
+        st.session_state.pop("rsi_screener_results", None)
+        st.session_state.pop("rsi_stage3_scores", None)
+        st.session_state.pop("scan_bottom_going_up_results", None)
+        elapsed = all_rsi.attrs.get("elapsed_seconds", 0)
+        st.success(
+            f"Found {len(candidates)} RSI candidates at or below {rsi_limit:.0f}. "
+            f"Favorites are not updated yet — that happens after the Going Up verification. "
+            f"RSI pass completed in {_format_scan_duration(elapsed)}."
+        )
+        if not all_rsi.empty:
+            st.caption(f"Saved full RSI scan to `{RSI_SCAN_RESULTS_FILE}`.")
 
     all_rsi = st.session_state.get("rsi_all_results")
     if all_rsi is not None and not all_rsi.empty:
@@ -1305,18 +1343,23 @@ def _bottom_phising() -> None:
         else []
     )
     st.caption(f"RSI candidates available for details: **{len(candidate_symbols)}**")
+    if candidate_symbols:
+        st.caption(
+            f"Estimated detail load: about {_format_scan_duration(_estimate_scan_seconds(len(candidate_symbols), seconds_per_symbol=1.6))}."
+        )
     if st.button("Load Candidate Details", key="scan_bottom_run_stage2", disabled=not candidate_symbols):
-        with st.spinner(
-            f"Loading quote, RSI, exchange, volume, and sector for {len(candidate_symbols)} candidates..."
-        ):
-            results, detail_unavailable = _load_favorite_details(
-                candidate_symbols,
-                time_period=int(rsi_period),
-            )
-            st.session_state.rsi_screener_results = results
-            st.session_state.rsi_favorite_detail_unavailable = detail_unavailable
-            st.session_state.pop("rsi_stage3_scores", None)
-            st.session_state.pop("scan_bottom_going_up_results", None)
+        clock = _GoingUpScanClock(label="Bottom Phishing details")
+        started = time.perf_counter()
+        results, detail_unavailable = _load_favorite_details(
+            candidate_symbols,
+            time_period=int(rsi_period),
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.rsi_screener_results = results
+        st.session_state.rsi_favorite_detail_unavailable = detail_unavailable
+        st.session_state.pop("rsi_stage3_scores", None)
+        st.session_state.pop("scan_bottom_going_up_results", None)
 
     screener = st.session_state.get("rsi_screener_results")
     detail_unavailable = st.session_state.get("rsi_favorite_detail_unavailable", pd.DataFrame())
@@ -1422,28 +1465,34 @@ def _breakout_scan() -> None:
         f"Ready to scan **{len(scan_symbols)}** symbols. "
         "Each symbol uses daily OHLC to test a close above the prior lookback high, volume expansion, and MA structure."
     )
+    st.caption(
+        f"Estimated breakout scan time: about {_format_scan_duration(_estimate_scan_seconds(len(scan_symbols), seconds_per_symbol=0.9))}."
+    )
 
     if st.button("Run Breakout Scan", type="primary", key="breakout_run_scan"):
-        with st.spinner(f"Scanning breakouts across {len(scan_symbols)} symbols..."):
-            results, unavailable = _scan_universe_for_breakouts(
-                scan_symbols,
-                scan_config,
-                pause_every=int(pause_every),
-                pause_seconds=int(pause_seconds),
-            )
-            st.session_state.breakout_scan_results = results
-            st.session_state.breakout_scan_unavailable = unavailable
-            st.session_state.pop("breakout_refined_results", None)
-            st.session_state.pop("breakout_going_up_results", None)
-            if not results.empty:
-                BREAKOUT_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                results.to_csv(BREAKOUT_SCAN_RESULTS_FILE, index=False)
-            elapsed = results.attrs.get("elapsed_seconds", 0)
-            st.success(
-                f"Found {len(results)} breakout matches out of {len(scan_symbols)} symbols in {elapsed:.1f} seconds."
-            )
-            if not results.empty:
-                st.caption(f"Saved breakout scan to `{BREAKOUT_SCAN_RESULTS_FILE}`.")
+        clock = _GoingUpScanClock(label="Breakout")
+        started = time.perf_counter()
+        results, unavailable = _scan_universe_for_breakouts(
+            scan_symbols,
+            scan_config,
+            pause_every=int(pause_every),
+            pause_seconds=int(pause_seconds),
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.breakout_scan_results = results
+        st.session_state.breakout_scan_unavailable = unavailable
+        st.session_state.pop("breakout_refined_results", None)
+        st.session_state.pop("breakout_going_up_results", None)
+        if not results.empty:
+            BREAKOUT_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            results.to_csv(BREAKOUT_SCAN_RESULTS_FILE, index=False)
+        elapsed = results.attrs.get("elapsed_seconds", 0)
+        st.success(
+            f"Found {len(results)} breakout matches out of {len(scan_symbols)} symbols in {_format_scan_duration(elapsed)}."
+        )
+        if not results.empty:
+            st.caption(f"Saved breakout scan to `{BREAKOUT_SCAN_RESULTS_FILE}`.")
 
     results = st.session_state.get("breakout_scan_results")
     unavailable = st.session_state.get("breakout_scan_unavailable", pd.DataFrame())
@@ -1461,23 +1510,26 @@ def _scan_universe_for_breakouts(
     config: BreakoutScanConfig,
     pause_every: int,
     pause_seconds: int,
+    clock: _GoingUpScanClock | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Scan the symbol universe for breakout setups."""
     rows = []
     unavailable_rows = []
-    progress = st.progress(0.0, text="Starting breakout scan...")
-    status = st.empty()
     started_at = time.perf_counter()
-    update_every = max(25, min(100, len(symbols) // 20 or 25))
+    total = max(len(symbols), 1)
 
     for index, symbol in enumerate(symbols):
-        if index == 0 or (index + 1) % update_every == 0 or index + 1 == len(symbols):
-            elapsed = time.perf_counter() - started_at
-            status.caption(
+        _tick_scan_clock(
+            clock,
+            done=index + 1,
+            total=total,
+            phase="Scanning breakouts",
+            detail=(
                 f"Checking {symbol} ({index + 1}/{len(symbols)}) · "
-                f"{len(rows)} matches · {len(unavailable_rows)} unavailable · {elapsed:.1f}s"
-            )
-            progress.progress((index + 1) / len(symbols), text=f"Breakout scan through {symbol}...")
+                f"{len(rows)} matches · {len(unavailable_rows)} unavailable"
+            ),
+            started_at=started_at,
+        )
 
         try:
             history = alpha_vantage_provider.get_price_history(
@@ -1497,13 +1549,17 @@ def _scan_universe_for_breakouts(
         rows.append(metrics)
 
         if pause_every > 0 and pause_seconds > 0 and (index + 1) % pause_every == 0 and index + 1 < len(symbols):
-            status.caption(
-                f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits."
+            _tick_scan_clock(
+                clock,
+                done=index + 1,
+                total=total,
+                phase="Paused",
+                detail=f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits.",
+                started_at=started_at,
+                extra_remaining=float(pause_seconds),
             )
             time.sleep(pause_seconds)
 
-    progress.empty()
-    status.empty()
     if not rows:
         frame = pd.DataFrame(rows)
     else:
@@ -1644,10 +1700,19 @@ def _render_breakout_results(results: pd.DataFrame) -> None:
         refinement_rsi_max=float(refinement_rsi_max),
     )
 
+    st.caption(
+        f"Estimated refinement time: about {_format_scan_duration(_estimate_scan_seconds(len(filtered), seconds_per_symbol=1.2))}."
+    )
     if st.button("Refine & Score Filtered Shortlist", type="primary", key="breakout_refine_score"):
-        with st.spinner(f"Refining {len(filtered)} symbols with MACD, ADX, and RSI..."):
-            st.session_state.breakout_refined_results = _score_breakout_refinements(filtered, refine_config)
-            st.session_state.pop("breakout_going_up_results", None)
+        clock = _GoingUpScanClock(label="Breakout refinement")
+        started = time.perf_counter()
+        st.session_state.breakout_refined_results = _score_breakout_refinements(
+            filtered,
+            refine_config,
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.pop("breakout_going_up_results", None)
 
     display_source = st.session_state.get("breakout_refined_results")
     if display_source is not None and not display_source.empty:
@@ -1706,16 +1771,26 @@ def _render_breakout_results(results: pd.DataFrame) -> None:
     )
 
 
-def _score_breakout_refinements(filtered: pd.DataFrame, config: BreakoutScanConfig) -> pd.DataFrame:
+def _score_breakout_refinements(
+    filtered: pd.DataFrame,
+    config: BreakoutScanConfig,
+    clock: _GoingUpScanClock | None = None,
+) -> pd.DataFrame:
     """Score filtered breakout matches with MACD, ADX, and RSI refinement."""
     rows = []
-    progress = st.progress(0.0, text="Starting breakout refinement...")
-    status = st.empty()
+    started_at = time.perf_counter()
+    total = max(len(filtered), 1)
 
     for index, row in filtered.reset_index(drop=True).iterrows():
         symbol = row["Ticker"]
-        status.caption(f"Refining {symbol} ({index + 1}/{len(filtered)})")
-        progress.progress((index + 1) / len(filtered), text=f"Refining {symbol}...")
+        _tick_scan_clock(
+            clock,
+            done=int(index) + 1,
+            total=total,
+            phase="Refining breakouts",
+            detail=f"Refining {symbol} ({int(index) + 1}/{len(filtered)})",
+            started_at=started_at,
+        )
 
         try:
             history = alpha_vantage_provider.get_price_history(
@@ -1736,8 +1811,6 @@ def _score_breakout_refinements(filtered: pd.DataFrame, config: BreakoutScanConf
             }
         rows.append(refined)
 
-    progress.empty()
-    status.empty()
     if not rows:
         return pd.DataFrame(rows)
     return (
@@ -1854,28 +1927,34 @@ def _pullback_scan() -> None:
         f"Ready to scan **{len(scan_symbols)}** symbols. "
         "Each symbol uses daily OHLC history to test trend, MA pullback, red candles, support, and hammer shape."
     )
+    st.caption(
+        f"Estimated pullback scan time: about {_format_scan_duration(_estimate_scan_seconds(len(scan_symbols), seconds_per_symbol=0.9))}."
+    )
 
     if st.button("Run Pullback Scan", type="primary", key="pullback_run_scan"):
-        with st.spinner(f"Scanning pullback setups across {len(scan_symbols)} symbols..."):
-            results, unavailable = _scan_universe_for_pullbacks(
-                scan_symbols,
-                scan_config,
-                pause_every=int(pause_every),
-                pause_seconds=int(pause_seconds),
-            )
-            st.session_state.pullback_scan_results = results
-            st.session_state.pullback_scan_unavailable = unavailable
-            st.session_state.pop("pullback_refined_results", None)
-            st.session_state.pop("pullback_going_up_results", None)
-            if not results.empty:
-                PULLBACK_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                results.to_csv(PULLBACK_SCAN_RESULTS_FILE, index=False)
-            elapsed = results.attrs.get("elapsed_seconds", 0)
-            st.success(
-                f"Found {len(results)} pullback matches out of {len(scan_symbols)} symbols in {elapsed:.1f} seconds."
-            )
-            if not results.empty:
-                st.caption(f"Saved pullback scan to `{PULLBACK_SCAN_RESULTS_FILE}`.")
+        clock = _GoingUpScanClock(label="Pullback")
+        started = time.perf_counter()
+        results, unavailable = _scan_universe_for_pullbacks(
+            scan_symbols,
+            scan_config,
+            pause_every=int(pause_every),
+            pause_seconds=int(pause_seconds),
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.pullback_scan_results = results
+        st.session_state.pullback_scan_unavailable = unavailable
+        st.session_state.pop("pullback_refined_results", None)
+        st.session_state.pop("pullback_going_up_results", None)
+        if not results.empty:
+            PULLBACK_SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            results.to_csv(PULLBACK_SCAN_RESULTS_FILE, index=False)
+        elapsed = results.attrs.get("elapsed_seconds", 0)
+        st.success(
+            f"Found {len(results)} pullback matches out of {len(scan_symbols)} symbols in {_format_scan_duration(elapsed)}."
+        )
+        if not results.empty:
+            st.caption(f"Saved pullback scan to `{PULLBACK_SCAN_RESULTS_FILE}`.")
 
     results = st.session_state.get("pullback_scan_results")
     unavailable = st.session_state.get("pullback_scan_unavailable", pd.DataFrame())
@@ -1893,23 +1972,26 @@ def _scan_universe_for_pullbacks(
     config: PullbackScanConfig,
     pause_every: int,
     pause_seconds: int,
+    clock: _GoingUpScanClock | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Scan the symbol universe for pullback setups."""
     rows = []
     unavailable_rows = []
-    progress = st.progress(0.0, text="Starting pullback scan...")
-    status = st.empty()
     started_at = time.perf_counter()
-    update_every = max(25, min(100, len(symbols) // 20 or 25))
+    total = max(len(symbols), 1)
 
     for index, symbol in enumerate(symbols):
-        if index == 0 or (index + 1) % update_every == 0 or index + 1 == len(symbols):
-            elapsed = time.perf_counter() - started_at
-            status.caption(
+        _tick_scan_clock(
+            clock,
+            done=index + 1,
+            total=total,
+            phase="Scanning pullbacks",
+            detail=(
                 f"Checking {symbol} ({index + 1}/{len(symbols)}) · "
-                f"{len(rows)} matches · {len(unavailable_rows)} unavailable · {elapsed:.1f}s"
-            )
-            progress.progress((index + 1) / len(symbols), text=f"Pullback scan through {symbol}...")
+                f"{len(rows)} matches · {len(unavailable_rows)} unavailable"
+            ),
+            started_at=started_at,
+        )
 
         try:
             history = alpha_vantage_provider.get_price_history(symbol, periods=config.history_periods, timeframe="Daily")
@@ -1925,13 +2007,17 @@ def _scan_universe_for_pullbacks(
         rows.append(metrics)
 
         if pause_every > 0 and pause_seconds > 0 and (index + 1) % pause_every == 0 and index + 1 < len(symbols):
-            status.caption(
-                f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits."
+            _tick_scan_clock(
+                clock,
+                done=index + 1,
+                total=total,
+                phase="Paused",
+                detail=f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits.",
+                started_at=started_at,
+                extra_remaining=float(pause_seconds),
             )
             time.sleep(pause_seconds)
 
-    progress.empty()
-    status.empty()
     if not rows:
         frame = pd.DataFrame(rows)
     else:
@@ -2085,10 +2171,19 @@ def _render_pullback_results(results: pd.DataFrame) -> None:
         refinement_rsi_max=float(refinement_rsi_max),
     )
 
+    st.caption(
+        f"Estimated refinement time: about {_format_scan_duration(_estimate_scan_seconds(len(filtered), seconds_per_symbol=1.2))}."
+    )
     if st.button("Refine & Score Filtered Shortlist", type="primary", key="pullback_refine_score"):
-        with st.spinner(f"Refining {len(filtered)} symbols with MACD, ADX, and RSI..."):
-            st.session_state.pullback_refined_results = _score_pullback_refinements(filtered, refine_config)
-            st.session_state.pop("pullback_going_up_results", None)
+        clock = _GoingUpScanClock(label="Pullback refinement")
+        started = time.perf_counter()
+        st.session_state.pullback_refined_results = _score_pullback_refinements(
+            filtered,
+            refine_config,
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.pop("pullback_going_up_results", None)
 
     display_source = st.session_state.get("pullback_refined_results")
     if display_source is not None and not display_source.empty:
@@ -2156,16 +2251,26 @@ def _render_pullback_results(results: pd.DataFrame) -> None:
     )
 
 
-def _score_pullback_refinements(filtered: pd.DataFrame, config: PullbackScanConfig) -> pd.DataFrame:
+def _score_pullback_refinements(
+    filtered: pd.DataFrame,
+    config: PullbackScanConfig,
+    clock: _GoingUpScanClock | None = None,
+) -> pd.DataFrame:
     """Score filtered pullback matches with MACD, ADX, and RSI refinement."""
     rows = []
-    progress = st.progress(0.0, text="Starting pullback refinement...")
-    status = st.empty()
+    started_at = time.perf_counter()
+    total = max(len(filtered), 1)
 
     for index, row in filtered.reset_index(drop=True).iterrows():
         symbol = row["Ticker"]
-        status.caption(f"Refining {symbol} ({index + 1}/{len(filtered)})")
-        progress.progress((index + 1) / len(filtered), text=f"Refining {symbol}...")
+        _tick_scan_clock(
+            clock,
+            done=int(index) + 1,
+            total=total,
+            phase="Refining pullbacks",
+            detail=f"Refining {symbol} ({int(index) + 1}/{len(filtered)})",
+            started_at=started_at,
+        )
 
         try:
             history = alpha_vantage_provider.get_price_history(symbol, periods=config.history_periods, timeframe="Daily")
@@ -2182,8 +2287,6 @@ def _score_pullback_refinements(filtered: pd.DataFrame, config: PullbackScanConf
             }
         rows.append(refined)
 
-    progress.empty()
-    status.empty()
     if not rows:
         return pd.DataFrame(rows)
     return (
@@ -2238,24 +2341,32 @@ def _render_going_up_verification(
         return
 
     st.caption(f"Ready to verify **{len(symbols)}** filtered symbol(s).")
+    st.caption(
+        f"Estimated report verification time: about {_format_scan_duration(_estimate_scan_seconds(len(symbols), seconds_per_symbol=8.0))}."
+    )
     result_key = f"{key_prefix}_going_up_results"
     if st.button(
         f"Verify reports and keep Going Up only ({len(symbols)})",
         type="primary",
         key=f"{key_prefix}_verify_going_up",
     ):
-        progress = st.progress(0.0, text="Starting Going Up verification...")
-        status = st.empty()
+        clock = _GoingUpScanClock(label="Going Up verification")
+        started_at = time.perf_counter()
         rows = []
         going_up: list[str] = []
         for index, symbol in enumerate(symbols):
-            status.caption(f"Verifying {symbol} ({index + 1}/{len(symbols)})")
-            progress.progress((index + 1) / len(symbols), text=f"Verifying {symbol}...")
+            _tick_scan_clock(
+                clock,
+                done=index + 1,
+                total=max(len(symbols), 1),
+                phase="Verifying reports",
+                detail=f"Verifying {symbol} ({index + 1}/{len(symbols)})",
+                started_at=started_at,
+            )
             batch_rows, batch_going_up = verify_going_up_symbols([symbol])
             rows.extend(batch_rows)
             going_up.extend(batch_going_up)
-        progress.empty()
-        status.empty()
+        clock.finish(time.perf_counter() - started_at)
 
         results = pd.DataFrame(rows)
         if not results.empty:
@@ -2491,13 +2602,19 @@ def _render_screener_results(screener: pd.DataFrame) -> None:
         st.info("Adjust Stage 2 filters until at least one symbol remains before scoring.")
         return
 
+    st.caption(
+        f"Estimated scoring time: about {_format_scan_duration(_estimate_scan_seconds(len(filtered), seconds_per_symbol=1.2))}."
+    )
     if st.button("Score Current Filtered Shortlist", key="scan_bottom_run_stage3"):
-        with st.spinner(f"Scoring {len(filtered)} filtered symbols with MACD and ADX..."):
-            st.session_state.rsi_stage3_scores = _score_stage3_candidates(
-                filtered.reset_index(drop=True),
-                max_rsi=float(max_rsi),
-            )
-            st.session_state.pop("scan_bottom_going_up_results", None)
+        clock = _GoingUpScanClock(label="Bottom Phishing scoring")
+        started = time.perf_counter()
+        st.session_state.rsi_stage3_scores = _score_stage3_candidates(
+            filtered.reset_index(drop=True),
+            max_rsi=float(max_rsi),
+            clock=clock,
+        )
+        clock.finish(time.perf_counter() - started)
+        st.session_state.pop("scan_bottom_going_up_results", None)
 
     scored = st.session_state.get("rsi_stage3_scores")
     if scored is not None and not scored.empty:
@@ -2536,24 +2653,27 @@ def _scan_csv_for_rsi_candidates(
     time_period: int,
     pause_every: int,
     pause_seconds: int,
+    clock: _GoingUpScanClock | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Scan CSV symbols using only Alpha Vantage RSI and return favorites candidates."""
     rows = []
     all_rows = []
     unavailable_rows = []
-    progress = st.progress(0.0, text="Starting RSI-only scan...")
-    status = st.empty()
     started_at = time.perf_counter()
-    update_every = max(25, min(100, len(symbols) // 20 or 25))
+    total = max(len(symbols), 1)
 
     for index, symbol in enumerate(symbols):
-        if index == 0 or (index + 1) % update_every == 0 or index + 1 == len(symbols):
-            elapsed = time.perf_counter() - started_at
-            status.caption(
+        _tick_scan_clock(
+            clock,
+            done=index + 1,
+            total=total,
+            phase="Scanning RSI",
+            detail=(
                 f"Checking RSI for {symbol} ({index + 1}/{len(symbols)}) · "
-                f"{len(all_rows)} valid · {len(unavailable_rows)} unavailable · {elapsed:.1f}s"
-            )
-            progress.progress((index + 1) / len(symbols), text=f"Checking RSI batch through {symbol}...")
+                f"{len(all_rows)} valid · {len(unavailable_rows)} unavailable"
+            ),
+            started_at=started_at,
+        )
         try:
             latest_rsi = alpha_vantage_provider.get_latest_rsi(symbol, time_period=time_period)
         except Exception as exc:  # noqa: BLE001 - skip unavailable symbols in screeners
@@ -2585,30 +2705,44 @@ def _scan_csv_for_rsi_candidates(
             )
 
         if pause_every > 0 and pause_seconds > 0 and (index + 1) % pause_every == 0 and index + 1 < len(symbols):
-            status.caption(
-                f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits."
+            _tick_scan_clock(
+                clock,
+                done=index + 1,
+                total=total,
+                phase="Paused",
+                detail=f"Paused after {index + 1} symbols for {pause_seconds} seconds to respect Alpha Vantage limits.",
+                started_at=started_at,
+                extra_remaining=float(pause_seconds),
             )
             time.sleep(pause_seconds)
 
-    progress.empty()
-    status.empty()
     candidates = pd.DataFrame(rows).sort_values("RSI", ascending=True) if rows else pd.DataFrame(rows)
     all_rsi = pd.DataFrame(all_rows).sort_values("RSI Daily", ascending=True).reset_index(drop=True) if all_rows else pd.DataFrame(all_rows)
     all_rsi.attrs["elapsed_seconds"] = time.perf_counter() - started_at
     return candidates, pd.DataFrame(unavailable_rows), all_rsi
 
 
-def _score_stage3_candidates(candidates: pd.DataFrame, max_rsi: float) -> pd.DataFrame:
+def _score_stage3_candidates(
+    candidates: pd.DataFrame,
+    max_rsi: float,
+    clock: _GoingUpScanClock | None = None,
+) -> pd.DataFrame:
     """Score filtered favorites with RSI, MACD, and ADX signals."""
     rows = []
     unique_candidates = candidates.drop_duplicates(subset=["Ticker"]).reset_index(drop=True)
-    progress = st.progress(0.0, text="Starting Stage 3 scoring...")
-    status = st.empty()
+    started_at = time.perf_counter()
+    total = max(len(unique_candidates), 1)
 
     for index, row in unique_candidates.iterrows():
         symbol = row["Ticker"]
-        status.caption(f"Scoring {symbol} ({index + 1}/{len(unique_candidates)})")
-        progress.progress((index + 1) / len(unique_candidates), text=f"Scoring {symbol}...")
+        _tick_scan_clock(
+            clock,
+            done=int(index) + 1,
+            total=total,
+            phase="Scoring shortlist",
+            detail=f"Scoring {symbol} ({int(index) + 1}/{len(unique_candidates)})",
+            started_at=started_at,
+        )
 
         notes = []
         rsi_value = float(row["RSI"])
@@ -2650,8 +2784,6 @@ def _score_stage3_candidates(candidates: pd.DataFrame, max_rsi: float) -> pd.Dat
             }
         )
 
-    progress.empty()
-    status.empty()
     if not rows:
         return pd.DataFrame(rows)
     return (
@@ -2690,7 +2822,11 @@ def _optional_round(value: object, digits: int = 4) -> float | None:
     return round(float(value), digits)
 
 
-def _load_favorite_details(symbols: list[str], time_period: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _load_favorite_details(
+    symbols: list[str],
+    time_period: int,
+    clock: _GoingUpScanClock | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load quote, overview, and RSI details for current favorites only."""
     rows = []
     unavailable_rows = []
@@ -2698,11 +2834,17 @@ def _load_favorite_details(symbols: list[str], time_period: int) -> tuple[pd.Dat
     if not unique_symbols:
         return pd.DataFrame(), pd.DataFrame()
 
-    progress = st.progress(0.0, text="Starting favorite detail lookup...")
-    status = st.empty()
+    started_at = time.perf_counter()
+    total = max(len(unique_symbols), 1)
     for index, symbol in enumerate(unique_symbols):
-        status.caption(f"Loading details for {symbol} ({index + 1}/{len(unique_symbols)})")
-        progress.progress((index + 1) / len(unique_symbols), text=f"Loading {symbol} details...")
+        _tick_scan_clock(
+            clock,
+            done=index + 1,
+            total=total,
+            phase="Loading details",
+            detail=f"Loading details for {symbol} ({index + 1}/{len(unique_symbols)})",
+            started_at=started_at,
+        )
         try:
             quote = alpha_vantage_provider.get_quote(symbol)
             rsi_history = alpha_vantage_provider.get_rsi_history(symbol, days=1, time_period=time_period)
@@ -2729,8 +2871,6 @@ def _load_favorite_details(symbols: list[str], time_period: int) -> tuple[pd.Dat
             }
         )
 
-    progress.empty()
-    status.empty()
     return pd.DataFrame(rows), pd.DataFrame(unavailable_rows)
 
 
